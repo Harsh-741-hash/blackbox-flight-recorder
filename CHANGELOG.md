@@ -2,6 +2,11 @@
 
 All notable changes to **blackbox-flight-recorder** are documented here.
 
+## [v1.0.4] — 2026-12-21
+
+- Recovery now warns about missing records at the start of any producer epoch, even when every surviving CRC is valid. A retained suffix uses the previous sequence in its segment header.
+- Benchmark summaries use recorded storage, requested duration and stress settings. Mixed or unknown storage is labeled explicitly.
+
 ## [v1.0.3] — 2026-12-21
 
 - Reject report paths that alias benchmark inputs or each other. Stage both reports before replacing either file.

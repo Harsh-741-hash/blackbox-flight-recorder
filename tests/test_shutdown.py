@@ -346,3 +346,49 @@ def test_retention_two_slots(ring, empty):
             f"bb_seg_{survivor:06}.wal", "bb_seg_000003.wal"]
         r = json.loads(sp.check_output([BIN / "bb_recover", "--dir", directory], timeout=5))
         assert r["valid_records"] == r["unique_telemetry_records"] == expected
+
+
+@pytest.mark.parametrize("mode", ["--strict", "--crash-tolerant"])
+@pytest.mark.parametrize("damaged", [1, 2, 3])
+def test_missing_prefix_in_each_epoch(ring, mode, damaged):
+    _, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        for epoch in (901, 7, 902):
+            finish(launch("producer", "--epoch", str(epoch), "--count", "6"))
+            finish(launch("writer", "--dir", directory, "--mode", "none"))
+        clean = json.loads(sp.check_output([BIN / "bb_recover", "--dir", directory,
+                                            mode, "--json"], timeout=5))
+        assert clean["unique_telemetry_records"] == 18 and clean["last_seq"] == 6
+        assert clean["seq_gaps"] == clean["missing_events"] == 0
+        path = Path(directory) / f"bb_seg_{damaged:06d}.wal"
+        data = path.read_bytes()
+        assert len(data) == 7 * 64
+        # Remove complete records. Every remaining CRC is still valid.
+        path.write_bytes(data[:64] + data[192:])
+        result = sp.run([BIN / "bb_recover", "--dir", directory, mode, "--json"],
+                        capture_output=True, timeout=5)
+        report = json.loads(result.stdout)
+        assert result.returncode == 2 and report["epochs"] == 3
+        assert report["unique_telemetry_records"] == 16 and report["crc_errors"] == 0
+        assert report["seq_gaps"] == 1 and report["missing_events"] == 2
+
+
+@pytest.mark.parametrize("removed", [0, 2])
+def test_retained_continuation_uses_header_baseline(ring, removed):
+    _, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        for prev in (0, 6):
+            finish(launch("producer", "--epoch", "81", "--count", "6",
+                          "--continue-seq", str(prev)))
+            finish(launch("writer", "--dir", directory, "--mode", "none"))
+        strict(directory, 12)
+        root = Path(directory)
+        (root / "bb_seg_000001.wal").unlink()
+        path = root / "bb_seg_000002.wal"
+        data = path.read_bytes()
+        path.write_bytes(data[:64] + data[64 * (1 + removed):])
+        result = sp.run([BIN / "bb_recover", "--dir", directory, "--strict", "--json"],
+                        capture_output=True, timeout=5)
+        report = json.loads(result.stdout)
+        assert result.returncode == (2 if removed else 0)
+        assert report["missing_events"] == removed and report["seq_gaps"] == int(removed > 0)

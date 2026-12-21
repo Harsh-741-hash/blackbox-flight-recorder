@@ -58,6 +58,8 @@ A slot can be free for reuse while its record still waits for a storage sync. Fo
 8. **Durable acknowledgement recorded:** `committed_records` advances, `commit_hist` records latency, and (if `--oracle` is set) `synced_seq=<N>` is appended to the sidecar file.
 9. **Recovered:** `bb_recover` reads the WAL segment after restart/fault and validates header, magic, event type, and CRC-32C.
 
+Recovery checks the first telemetry sequence of every epoch. With `prev_last_seq = 0` it expects sequence 1. If retention removed an earlier segment, the surviving header supplies the baseline. Use `--continue-seq` with the same epoch and its existing history. A nonzero starting offset with no history is indistinguishable from a missing prefix.
+
 ### Per-Mode Acknowledgement & Durability Matrix
 
 The writer releases ring slots and counts durable records at different points.

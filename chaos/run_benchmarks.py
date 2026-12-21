@@ -768,12 +768,12 @@ def run_e3(args, state, meta):
 
 
 def run_e4(args, state, meta):
-    run_id = "E4-soak-600s"
+    dur = 3 if args.smoke else E4_CONFIG["duration_s"]
+    run_id = f"E4-soak-{dur}s"
     out_file = args.out_dir / "e4.jsonl"
     if state.is_done(run_id):
         print(f"[SKIP resume] {run_id}", flush=True)
         return
-    dur = 3 if args.smoke else E4_CONFIG["duration_s"]
     rate = E4_CONFIG["rate_evps"]
     proj = int(rate * dur * RECORD_BYTES)
     if not args.smoke:
@@ -880,6 +880,7 @@ def run_e4(args, state, meta):
     rec = {
         "run_id": run_id,
         "experiment": "E4",
+        "duration_req_s": dur,
         "utc": utc_now(),
         "storage": "tmpfs" if args.smoke else "card_ext4",
         "meta": meta,

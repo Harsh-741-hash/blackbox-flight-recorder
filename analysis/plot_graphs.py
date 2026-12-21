@@ -240,7 +240,7 @@ def plot_e3_e4(f6_summary, e4_samples, out_dir, *, v1=False):
         ax2.tick_params(axis="y", labelcolor="#d62728")
         ax2.grid(True, linestyle="--", alpha=0.4)
         ax2b = ax2.twinx()
-        ax2b.plot(ts, blks, color="#1f77b4", linewidth=1.8, linestyle="--", label="mmcblk0 written (MB)")
+        ax2b.plot(ts, blks, color="#1f77b4", linewidth=1.8, linestyle="--", label="mmcblk0 written (MB)" if v1 else "Block writes (MB)")
         ax2b.set_ylabel("Measured Block Bytes Written (MB)", color="#1f77b4")
         ax2b.tick_params(axis="y", labelcolor="#1f77b4")
         ax2.set_title("E4 — 10-min Soak + stress-ng (cores 2-3, Pi 5 microSD)"

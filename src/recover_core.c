@@ -612,26 +612,15 @@ int bb_recover_dir(const char *dir,
                     raise_exit(&summary->exit_code, BB_EXIT_WARN);
                 } else {
                     summary->unique_telemetry_records++;
-                    if (et->has_seq) {
-                        if (rec.seq > et->max_seq + 1ULL) {
-                            summary->seq_gaps++;
-                            summary->missing_events += (rec.seq - et->max_seq - 1ULL);
-                            raise_exit(&summary->exit_code, BB_EXIT_WARN);
-                        }
-                        if (rec.seq > et->max_seq) {
-                            et->max_seq = rec.seq;
-                        }
-                    } else {
-                        if (rec.seq > 1ULL && sr.prev_last_seq == 0ULL && epochs.len == 1u) {
-                            /* Missing events at the start of the first epoch (e.g., dropped head in F5) */
-                            summary->seq_gaps++;
-                            summary->missing_events += (rec.seq - 1ULL);
-                            raise_exit(&summary->exit_code, BB_EXIT_WARN);
-                        } else if (sr.prev_last_seq > 0ULL && rec.seq > sr.prev_last_seq + 1ULL) {
-                            summary->seq_gaps++;
-                            summary->missing_events += (rec.seq - sr.prev_last_seq - 1ULL);
-                            raise_exit(&summary->exit_code, BB_EXIT_WARN);
-                        }
+                    /* A new epoch starts at 1. A retained suffix instead carries
+                     * the prior segment's last sequence in its first header. */
+                    uint64_t prior = et->has_seq ? et->max_seq : sr.prev_last_seq;
+                    if (rec.seq > prior && rec.seq - prior > 1ULL) {
+                        summary->seq_gaps++;
+                        summary->missing_events += rec.seq - prior - 1ULL;
+                        raise_exit(&summary->exit_code, BB_EXIT_WARN);
+                    }
+                    if (!et->has_seq || rec.seq > et->max_seq) {
                         et->max_seq = rec.seq;
                         et->has_seq = true;
                     }

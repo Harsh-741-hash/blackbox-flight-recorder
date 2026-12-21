@@ -229,6 +229,32 @@ def e1_attempts(raw_dir, state):
     return attempts
 
 
+def storage_evidence(records):
+    labels = {"card_ext4": "pi_microsd_ext4", "tmpfs": "pi_tmpfs"}
+    kinds = {labels.get(r.get("storage"), "unknown") for r in records}
+    if len(kinds) > 1:
+        return "mixed"
+    return next(iter(kinds), "unknown")
+
+
+def duration_label(record):
+    # Older E4 records store the requested duration only in the producer argv.
+    duration = record.get("duration_req_s")
+    cmd = record.get("producer_cmd") or []
+    if duration is None and "--duration" in cmd:
+        pos = cmd.index("--duration") + 1
+        if pos < len(cmd):
+            duration = cmd[pos]
+    return f"{duration}s" if duration is not None else "unknown-duration"
+
+
+def soak_label(record):
+    stress = "unknown-stress"
+    if "stress_cmd" in record:
+        stress = "stress" if record["stress_cmd"] else "no-stress"
+    return f"soak-{duration_label(record)}-{stress}"
+
+
 def build_rows(raw_dir, f6_log=None, *, v1=False):
     rows = []
     state_path = Path(raw_dir) / "state.json"
@@ -258,7 +284,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
                 "mode": m,
                 "status": sub[0].get("status", "incomplete"),
                 "latency_kind": "n/a",
-                "evidence_type": "pi_microsd_ext4",
+                "evidence_type": storage_evidence(attempts),
                 "trials": len(attempts),
                 "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
                 "logical_bytes_measured": 0,
@@ -345,7 +371,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             "mode": m,
             "status": "partial" if failed else "completed",
             "latency_kind": latency_kind_for(m),
-            "evidence_type": "pi_microsd_ext4",
+            "evidence_type": storage_evidence(attempts),
             "trials": len(attempts),
             "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
             "offered_evps_med": fmt(med(p_off), 1),
@@ -393,7 +419,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             "mode": f"{r['mode_id']}@{r['rate_req_evps']}",
             "status": "completed",
             "latency_kind": latency_kind_for(r["mode_id"]),
-            "evidence_type": "pi_microsd_ext4",
+            "evidence_type": storage_evidence([r]),
             "trials": 1,
             "offered_evps_med": fmt(r["rate_req_evps"], 1),
             "enqueued_evps_med": fmt(r["producer"]["enqueued"] / max(r["producer"]["elapsed_s"], 1e-9), 1),
@@ -403,7 +429,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             "logical_bytes_estimated": 0,
             "block_bytes_measured": r["block_bytes"],
             "write_amp_med": fmt(r["write_amp"], 3),
-            "notes": f"2s short burst ramp (not indefinite steady-state); writer_elapsed_s={r['writer']['elapsed_s']}",
+            "notes": f"{duration_label(r)} short burst ramp (not indefinite steady-state); writer_elapsed_s={r['writer']['elapsed_s']}",
         })
     for rate in (5000, 10000, 20000):
         rid = f"E1b-fsync-batch1-{rate}"
@@ -413,7 +439,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
                 "mode": f"fsync-batch1@{rate}",
                 "status": "skipped_budget_protection",
                 "latency_kind": "n/a",
-                "evidence_type": "pi_microsd_ext4",
+                "evidence_type": "pi_microsd_ext4" if v1 else "not_run",
                 "trials": 0,
                 "logical_bytes_measured": 0,
                 "logical_bytes_estimated": 0,
@@ -454,7 +480,8 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
     # ---- E3 (F1-F5 from Pi, with reconstructed logical bytes) ----
     for r in load_jsonl(Path(raw_dir) / "e3.jsonl"):
         case = r["case"]
-        is_card = r["storage"] == "card_ext4"
+        evidence = storage_evidence([r])
+        is_card = evidence == "pi_microsd_ext4"
         recon = reconstruct_e3_logical(case, r.get("trials", [])) if is_card else 0
         old_est = r.get("logical_bytes_est", 0)
         rows.append({
@@ -462,7 +489,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             "mode": case,
             "status": "completed",
             "latency_kind": "n/a",
-            "evidence_type": "pi_microsd_ext4" if is_card else "pi_tmpfs",
+            "evidence_type": evidence,
             "trials": r["executed_trials"],
             "logical_bytes_measured": 0,
             "logical_bytes_estimated": recon,
@@ -470,7 +497,8 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             "notes": (
                 f"rc={r['rc']} elapsed_s={r['wall_elapsed_s']}; "
                 f"reconstructed_logical_lower_bound={recon} B (old_proj={old_est} B)"
-                if is_card else f"rc={r['rc']} elapsed_s={r['wall_elapsed_s']}; tmpfs fixture"
+                if is_card else f"rc={r['rc']} elapsed_s={r['wall_elapsed_s']}; "
+                + ("tmpfs fixture" if evidence == "pi_tmpfs" else "unknown storage")
             ),
         })
 
@@ -505,16 +533,19 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
         p = r["producer"]
         rec = r.get("recover") or {}
         blk = r["block_bytes"]
+        retention = " (16-seg retention)" if v1 else ""
+        wear = (f" tbw_1x_pct={100.0 * blk / TBW_ASSUMED_BYTES:.6f}%"
+                if r.get("storage") == "card_ext4" else "")
         c50, c50_s = classify_quantile_series([{"value_ns": w.get("commit_p50_ns"), "q": 0.50, "count": w.get("committed"), "overflow_count": w.get("commit_overflow"), "max_ns": w.get("commit_max_ns")}])
         c99, c99_s = classify_quantile_series([{"value_ns": w.get("commit_p99_ns"), "q": 0.99, "count": w.get("committed"), "overflow_count": w.get("commit_overflow"), "max_ns": w.get("commit_max_ns")}])
         c999, c999_s = classify_quantile_series([{"value_ns": w.get("commit_p999_ns"), "q": 0.999, "count": w.get("committed"), "overflow_count": w.get("commit_overflow"), "max_ns": w.get("commit_max_ns")}])
         c_max_ms = (w["commit_max_ns"] / 1e6) if w.get("commit_max_ns") is not None else None
         rows.append({
             "experiment": "E4",
-            "mode": "soak-600s-stress",
+            "mode": soak_label(r),
             "status": "completed",
             "latency_kind": "durable_commit",
-            "evidence_type": "pi_microsd_ext4",
+            "evidence_type": storage_evidence([r]),
             "trials": 1,
             "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
             "offered_evps_med": fmt(p["offered"] / max(p["elapsed_s"], 1e-9), 1),
@@ -537,10 +568,9 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             "write_amp_med": fmt(r["write_amp"], 3),
             "notes": (
                 f"enq_ns={p['enq_p50_ns']}/{p['enq_p99_ns']}/{p['enq_p999_ns']} max={p['enq_max_ns']}; "
-                f"recover_rc={r['recover_rc']} retained={rec.get('valid_records')}/{w['committed']} (16-seg retention); "
+                f"recover_rc={r['recover_rc']} retained={rec.get('valid_records')}/{w['committed']}{retention}; "
                 f"gov={r['governor_start']}->{r['governor_end']} throt={r['throttled_start']}->{r['throttled_end']} "
-                f"temp={r['temp_start_c']}/{r['temp_peak_c']}/{r['temp_end_c']}C "
-                f"tbw_1x_pct={100.0 * blk / TBW_ASSUMED_BYTES:.6f}%"
+                f"temp={r['temp_start_c']}/{r['temp_peak_c']}/{r['temp_end_c']}C{wear}"
             ),
         })
     return rows

@@ -808,3 +808,41 @@ def test_distinct_f6_identities_in_partial_log(tmp_path):
     records = [trial, dict(trial, seed=2), dict(trial, mode="naive"), dict(trial, trial=1)]
     log.write_text("\n".join(map(json.dumps, records)))
     assert sum(r["trials"] for r in ar.build_rows(tmp_path, log)) == 4
+
+
+@pytest.mark.parametrize("storage,label", [
+    ("tmpfs", "pi_tmpfs"), ("card_ext4", "pi_microsd_ext4"), ("other", "unknown"),
+    (None, "unknown"),
+])
+def test_storage_and_duration_from_evidence(tmp_path, storage, label):
+    rec = dict(mode_id="none", storage=storage, logical_bytes=64, block_bytes=0,
+               write_amp=None, rate_req_evps=10, duration_req_s=3, stress_cmd=None,
+               producer=dict(offered=1, enqueued=1, elapsed_s=3, dropped=0, enq_p50_ns=1,
+                             enq_p99_ns=1, enq_p999_ns=1, enq_max_ns=1),
+               writer=dict(committed=1, committed_evps=1, elapsed_s=3, pad_records=0,
+                           seal_max_ns=1, commit_overflow=0, write_ret_p99_ns=1),
+               recover_rc=0, governor_start=None, governor_end=None, throttled_start=None,
+               throttled_end=None, temp_start_c=None, temp_peak_c=None, temp_end_c=None)
+    for name in ("e1", "e1b", "e4"):
+        (tmp_path / f"{name}.jsonl").write_text(json.dumps(rec))
+    e1, ramp, soak = ar.build_rows(tmp_path)
+    assert all(row["evidence_type"] == label for row in (e1, ramp, soak))
+    assert ramp["notes"].startswith("3s ")
+    assert soak["mode"] == "soak-3s-no-stress"
+    assert "16-seg" not in soak["notes"]
+    assert ("tbw_1x_pct" in soak["notes"]) == (storage == "card_ext4")
+
+
+def test_mixed_storage_and_unknown_attempts(tmp_path):
+    rows = [dict(mode_id="none", status="timeout", storage=s) for s in ("tmpfs", "card_ext4")]
+    path = tmp_path / "e1.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    assert ar.build_rows(tmp_path)[0]["evidence_type"] == "mixed"
+    path.write_text(json.dumps({"mode_id": "none", "status": "timeout"}))
+    assert ar.build_rows(tmp_path)[0]["evidence_type"] == "unknown"
+
+
+def test_legacy_and_missing_soak_metadata():
+    record = {"producer_cmd": ["bb_producer", "--duration", "30"], "stress_cmd": ["stress-ng"]}
+    assert ar.soak_label(record) == "soak-30s-stress"
+    assert ar.soak_label({}) == "soak-unknown-duration-unknown-stress"
