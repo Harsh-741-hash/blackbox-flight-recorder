@@ -1,0 +1,25 @@
+# Repository-level line-ending and binary-asset protection.
+# Ensures clean checkouts and Windows-created git archives keep LF for scripts/sources.
+* text=auto
+
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.csv text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.service text eol=lf
+*.cast text eol=lf
+Makefile text eol=lf
+tests/Makefile text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+*.gif binary
+*.png binary
+fuzz/corpus/* binary

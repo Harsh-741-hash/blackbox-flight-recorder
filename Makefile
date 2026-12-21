@@ -9,7 +9,7 @@ BUILD_DIR := build
 CORE_OBJS := $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/shm_ring.o $(BUILD_DIR)/wal_io.o $(BUILD_DIR)/recover_core.o
 BINS      := $(BUILD_DIR)/bb_producer $(BUILD_DIR)/bb_writer $(BUILD_DIR)/bb_naive_writer $(BUILD_DIR)/bb_recover $(BUILD_DIR)/bench_crc32c
 
-.PHONY: all test sanitizers clean chaos-smoke chaos-check
+.PHONY: all test sanitizers clean chaos-smoke chaos-check fuzz-smoke
 
 all: $(BUILD_DIR) $(CORE_OBJS) $(BINS)
 	$(MAKE) -C tests all
@@ -61,3 +61,11 @@ chaos-check: all
 	bash -n chaos/f6_dm_flakey.sh
 	bash chaos/f6_dm_flakey.sh --check
 	python3 -m pytest -q tests/test_chaos.py
+
+# x86_64 recovery scanner correctness smoke test (clang + libFuzzer). Pi builds stay gcc-only.
+FUZZ_CC ?= clang
+FUZZ_TIME ?= 60
+fuzz-smoke: $(BUILD_DIR)
+	$(FUZZ_CC) -std=c11 -O1 -g -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -fsanitize=fuzzer,address,undefined -Iinclude \
+		fuzz/fuzz_recover.c src/recover_core.c src/wal_io.c src/crc32c.c -o $(BUILD_DIR)/fuzz_recover -lrt -pthread -lm
+	./$(BUILD_DIR)/fuzz_recover fuzz/corpus -max_total_time=$(FUZZ_TIME)
