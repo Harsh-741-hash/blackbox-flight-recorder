@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make python3-pytest strace
+
+      - name: Build (C11, -Wall -Wextra -Werror -O2)
+        run: make
+
+      - name: Run CRC-32C tests
+        run: ./tests/test_crc32c
+
+      - name: Run latency histogram tests
+        run: ./tests/test_hist
+
+      - name: Run SHM ring tests (10M cross-core stress)
+        run: ./tests/test_shm_ring --name /bb_ci_ring
+
+      - name: Run WAL recovery tests
+        run: ./tests/test_recover
+
+      - name: Run in-memory crash simulation
+        run: ./tests/test_crashsim
+
+      - name: Run shutdown, writer restart and chaos regression tests
+        run: pytest -q
+
+      - name: Smoke test F1 through F5 in RAM
+        run: make chaos-smoke
+
+      - name: Lower mmap_rnd_bits for TSan on arm64 runner
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Run ASan/UBSan and TSan/UBSan suites
+        run: make sanitizers
+
+      - name: Fuzz smoke test (Phase 7+; x86_64 only, clang libFuzzer, 60 s)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          if [ -f fuzz/fuzz_recover.c ] && [ -f src/recover_core.c ]; then
+            if ! command -v clang >/dev/null 2>&1; then
+              sudo apt-get install -y clang
+            fi
+            mkdir -p build
+            clang -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -Iinclude \
+              fuzz/fuzz_recover.c src/recover_core.c src/crc32c.c -o build/fuzz_recover
+            ./build/fuzz_recover fuzz/corpus -max_total_time=60
+          else
+            echo "SKIP: fuzz/fuzz_recover.c not yet implemented"
+          fi
+
+  # Independent job so a blocked dm-flakey kernel/sandbox never masks build/sanitizer results.
+  # Status: UNVERIFIED until executed on GitHub Actions.
+  f6-probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Early functional probe for F6 dm-flakey silent drop_writes (Option B)
+        run: |
+          set -euo pipefail
+          sudo modprobe dm_flakey
+          LOS=$(command -v losetup || ([ -x /sbin/losetup ] && echo /sbin/losetup) || echo /usr/sbin/losetup)
+          DMS=$(command -v dmsetup || ([ -x /sbin/dmsetup ] && echo /sbin/dmsetup) || echo /usr/sbin/dmsetup)
+          IMG=$(mktemp /tmp/bb_flakey_probe.XXXXXX)
+          DM_NAME="bb_flakey_probe_$$"
+          DM_DEV="/dev/mapper/$DM_NAME"
+          LOOP_DEV=""
+          cleanup() {
+            set +e
+            sudo "$DMS" remove "$DM_NAME" >/dev/null 2>&1 || true
+            if [ -n "$LOOP_DEV" ]; then
+              sudo "$LOS" -d "$LOOP_DEV" >/dev/null 2>&1 || true
+            fi
+            rm -f "$IMG"
+          }
+          trap cleanup EXIT
+
+          # 2 MiB disposable backing file
+          truncate -s 2M "$IMG"
+          LOOP_DEV=$(sudo "$LOS" --find --show "$IMG")
+          SECTORS=$(sudo blockdev --getsz "$LOOP_DEV")
+
+          # Run direct block I/O under sudo because /dev/mapper/* is typically root:disk 0660
+          sudo "$DMS" create "$DM_NAME" --table "0 $SECTORS linear $LOOP_DEV 0"
+          ls -l "$DM_DEV"
+          sudo python3 - "$DM_DEV" <<'PY'
+          import mmap, os, sys
+          dev = sys.argv[1]
+          b = mmap.mmap(-1, 4096)
+          b.write(b"A" * 4096)
+          fd = os.open(dev, os.O_WRONLY | os.O_DIRECT)
+          assert os.write(fd, b) == 4096
+          os.fsync(fd)
+          os.close(fd)
+          b.close()
+          PY
+
+          # Switch to dm-flakey with drop_writes (up_interval=0, down_interval=60)
+          sudo "$DMS" suspend "$DM_NAME"
+          sudo "$DMS" load "$DM_NAME" --table "0 $SECTORS flakey $LOOP_DEV 0 0 60 1 drop_writes"
+          sudo "$DMS" resume "$DM_NAME"
+
+          # Write must return 4096 / exit 0 while silently dropped
+          sudo python3 - "$DM_DEV" <<'PY'
+          import mmap, os, sys
+          dev = sys.argv[1]
+          b = mmap.mmap(-1, 4096)
+          b.write(b"B" * 4096)
+          fd = os.open(dev, os.O_WRONLY | os.O_DIRECT)
+          assert os.write(fd, b) == 4096
+          os.fsync(fd)
+          os.close(fd)
+          b.close()
+          PY
+
+          # Reload linear and verify dropped bytes did NOT persist
+          sudo "$DMS" suspend "$DM_NAME"
+          sudo "$DMS" load "$DM_NAME" --table "0 $SECTORS linear $LOOP_DEV 0"
+          sudo "$DMS" resume "$DM_NAME"
+          sudo python3 - "$DM_DEV" <<'PY'
+          import mmap, os, sys
+          dev = sys.argv[1]
+          b = mmap.mmap(-1, 4096)
+          fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+          n = os.readv(fd, [b])
+          os.close(fd)
+          assert n == 4096 and b[:] == b"A" * 4096, f"drop_writes FAILED: n={n} got {b[:16]!r}"
+          b.close()
+          print("F6 functional dm-flakey drop_writes probe PASSED")
+          PY
+
+  f6-trials:
+    needs: f6-probe
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unprivileged binaries
+        run: make
+      - name: Load the tested target on this fresh runner
+        run: sudo modprobe dm_flakey
+      - name: Run 40 isolated ext4 drop_writes trials
+        env:
+          BB_F6_PROBE: passed
+          BB_HOST: ${{ runner.environment }}
+        run: bash chaos/f6_dm_flakey.sh

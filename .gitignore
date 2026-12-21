@@ -1,0 +1,40 @@
+# Local planning notes (never commit)
+planning/
+
+# Build artifacts
+build/
+*.o
+*.d
+*.a
+
+# Runtime benchmark logs and raw CSVs (keep summary tracked)
+results/*
+!results/eval_summary.csv
+
+# WAL segments and repair leftovers
+*.wal
+*.wal.discarded
+*.wal.discarded.[0-9]*
+
+# Demo recordings (keep final demo.gif and demo.cast if approved; ignore mp4 & temps)
+*.cast.tmp
+docs/demo.mp4
+
+# libFuzzer crash / timeout / artifact outputs (tracked fuzz/corpus/ holds small seeds only)
+fuzz/crash-*
+fuzz/leak-*
+fuzz/timeout-*
+fuzz/oom-*
+fuzz/slow-unit-*
+crash-*
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local secrets / environment overrides
+*.local
+*.env
+.env

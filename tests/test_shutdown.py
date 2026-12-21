@@ -1,0 +1,348 @@
+"""Phase 3b. Isolate every ring and WAL. BB_EXT4_DIR selects a real disk for replay."""
+import json
+import os
+from pathlib import Path
+import signal
+import struct
+import subprocess as sp
+from tempfile import TemporaryDirectory
+import time
+import uuid
+
+import pytest
+
+BIN = Path(__file__).resolve().parents[1] / "build"
+MODES = ("none", "fdatasync-batch", "fsync-every", "odirect")
+
+
+@pytest.fixture
+def ring():
+    path = Path("/dev/shm") / ("bb3b_" + uuid.uuid4().hex)
+    children = []
+
+    def launch(role, *args):
+        child = sp.Popen([BIN / ("bb_" + role), "--name", "/" + path.name, *args],
+                         stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+        children.append(child)
+        return child
+
+    try:
+        yield path, launch
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=5)
+        path.unlink(missing_ok=True)
+
+
+def finish(child):
+    out, err = child.communicate(timeout=8)
+    assert child.returncode == 0, (out, err)
+    return json.loads(out)
+
+
+def counters(path):
+    with path.open("rb") as f:
+        data = f.read(136)
+    return tuple(struct.unpack_from("<Q", data, off)[0] for off in (64, 128))
+
+
+def wait_tail(path, minimum, writer):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if writer.poll() is not None:
+            pytest.fail(f"premature writer exit {writer.communicate()}")
+        try:
+            with path.open("rb") as f:
+                data = f.read(136)
+        except FileNotFoundError:
+            time.sleep(0.001)
+            continue
+        if len(data) >= 136 and struct.unpack_from("<Q", data, 128)[0] >= minimum:
+            return
+        time.sleep(0.001)
+    pytest.fail("writer made no progress")
+
+
+def strict(directory, count):
+    result = sp.run([BIN / "bb_recover", "--dir", directory, "--json"],
+                    text=True, capture_output=True, timeout=8)
+    assert result.returncode == 0, result
+    r = json.loads(result.stdout)
+    assert r["valid_records"] == r["unique_telemetry_records"] == count
+    assert r["dup_seqs"] == r["seq_gaps"] == r["crc_errors"] == 0
+    assert r["first_seq"] == 1 and r["last_seq"] == count
+
+
+def test_real_kill_restart(ring):
+    path, launch = ring
+    with TemporaryDirectory(dir=os.getenv("BB_EXT4_DIR")) as directory:
+        prod = finish(launch("producer", "--count", "75", "--rate", "10000"))
+        assert prod["enqueued"] == 75 and counters(path) == (75, 0)
+        # One peek sees all 75. Publishing tail=63 proves append returned
+        # after staging the other 12. Both automatic flushes are held off.
+        args = ("writer", "--dir", directory, "--mode", "odirect", "--batch", "75",
+                "--sync-ms", "60000")
+        first = launch(*args, "--exit-on-idle", "60000")
+        wait_tail(path, 63, first)
+        first.kill()
+        assert first.wait(timeout=5) == -signal.SIGKILL
+        assert counters(path) == (75, 63)
+        seg = Path(directory) / "bb_seg_000001.wal"
+        prefix = seg.read_bytes()
+        assert len(prefix) == 4096
+        replay = finish(launch(*args, "--exit-on-idle", "0"))
+        assert replay["synchronized"] == replay["written"] == 12
+        assert replay["pending"] == 0 and replay["last_synced_seq"] == 75
+        assert counters(path) == (75, 75)
+        assert seg.read_bytes() == prefix
+        strict(directory, 75)
+        # Check every byte against the retained SHM slots, excluding PAD.
+        slots = path.read_bytes()[256:256 + 75 * 64]
+        second = (Path(directory) / "bb_seg_000002.wal").read_bytes()
+        assert prefix[64:] + second[64:64 + 12 * 64] == slots
+
+
+@pytest.mark.parametrize("trial", range(14))
+def test_midrun_shutdown(ring, trial):
+    sig = signal.SIGTERM if trial < 10 else signal.SIGINT
+    mode = MODES[trial % 4]
+    path, launch = ring
+    with TemporaryDirectory(dir=None if mode == "odirect" else "/dev/shm") as directory:
+        writer = launch("writer", "--dir", directory, "--mode", mode, "--sync-ms", "50",
+                        "--exit-on-idle", "10000")
+        producer = launch("producer", "--rate", "5000", "--duration", "20")
+        wait_tail(path, 65 + trial * 3, writer)
+        assert producer.poll() is None
+        first, second = (producer, writer) if trial % 2 else (writer, producer)
+        first.send_signal(sig)
+        second.send_signal(sig)
+        p, w = finish(producer), finish(writer)
+        n = p["enqueued"]
+        assert 65 <= n < 100000 and p["dropped"] == 0
+        assert counters(path) == (n, n)
+        assert w["written"] == w["synchronized"] == w["committed"] == n
+        assert w["pending"] == 0 and w["write_ret_count"] == w["commit_count"] == n
+        assert w["last_synced_seq"] == n
+        strict(directory, n)
+
+
+def test_lower_sequence_epoch_on_final_seal(ring):
+    path, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        oracle = Path(directory) / "oracle"
+        writer = launch("writer", "--dir", directory, "--mode", "fdatasync-batch",
+                        "--sync-ms", "60000", "--exit-on-idle", "10000", "--oracle", oracle)
+        for epoch, count in ((901, 100), (902, 7)):
+            p = finish(launch("producer", "--epoch", str(epoch), "--count", str(count)))
+            assert p["enqueued"] == count
+            wait_tail(path, count, writer)
+        writer.terminate()
+        w = finish(writer)
+        assert w["synchronized"] == 107 and w["last_synced_seq"] == 7
+        assert oracle.read_text().splitlines() == ["synced_seq=100", "synced_seq=7"]
+        r = json.loads(sp.check_output([BIN / "bb_recover", "--dir", directory], timeout=5))
+        assert r["epochs"] == 2 and r["unique_telemetry_records"] == 107
+
+
+@pytest.mark.parametrize("damage", [b"", bytes(range(25)), bytes(128)])
+def test_repaired_empty_restart(ring, damage):
+    _, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        old = Path(directory) / "bb_seg_000001.wal"
+        old.write_bytes(damage)
+        finish(launch("producer", "--count", "12"))
+        finish(launch("writer", "--dir", directory, "--exit-on-idle", "0"))
+        assert not old.exists()
+        if damage:
+            assert Path(str(old) + ".discarded").read_bytes() == damage
+        strict(directory, 12)
+
+
+def test_stale_writer_first(ring):
+    path, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        finish(launch("producer", "--count", "10"))
+        finish(launch("writer", "--dir", directory, "--exit-on-idle", "0"))
+        assert counters(path) == (10, 10)
+        stale = launch("writer", "--dir", directory, "--wait-ring", "100")
+        _, err = stale.communicate(timeout=5)
+        assert stale.returncode == 1 and "stale completed ring" in err
+        w = launch("writer", "--dir", directory, "--exit-on-idle", "10000")
+        prod = launch("producer", "--continuous", "--rate", "2000")
+        wait_tail(path, 20, w)
+        prod.terminate()
+        count = finish(prod)["enqueued"]
+        w.terminate()
+        assert finish(w)["synchronized"] == count
+
+
+@pytest.mark.parametrize("sealed, final", [
+    (b"", b""), (b"", b"partial"), (b"bad", bytes(128)), (bytes(64), b""),
+])
+def test_corruption_preserves_evidence(ring, sealed, final):
+    _, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        root = Path(directory)
+        original = {"bb_seg_000001.wal": sealed, "bb_seg_000002.wal": final,
+                    "bb_seg_000002.wal.discarded": b"existing evidence"}
+        for name, data in original.items():
+            (root / name).write_bytes(data)
+        finish(launch("producer", "--count", "8"))
+        repair = sp.run([BIN / "bb_recover", "--dir", directory,
+                         "--crash-tolerant", "--repair"], capture_output=True, timeout=5)
+        assert repair.returncode == 3
+        assert {p.name: p.read_bytes() for p in root.iterdir()} == original
+        writer = launch("writer", "--dir", directory, "--exit-on-idle", "0")
+        writer.communicate(timeout=5)
+        assert writer.returncode == 3
+        assert {p.name: p.read_bytes() for p in root.iterdir()} == original
+
+
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("epoch, carry", [(22, 0), (11, 10)])
+def test_empty_epoch_metadata(ring, pad, epoch, carry):
+    _, launch = ring
+    with TemporaryDirectory() as directory:
+        def record(session, count, prev):
+            finish(launch("producer", "--epoch", str(session), "--count", str(count),
+                          "--continue-seq", str(prev)))
+            finish(launch("writer", "--dir", directory, "--exit-on-idle", "0",
+                          "--mode", "odirect" if pad else "none"))
+
+        record(11, 10, 0)
+        record(epoch, 3, carry)
+        root = Path(directory)
+        seg = root / "bb_seg_000002.wal"
+        data = seg.read_bytes()
+        # Preserve the real header. Use the writer's CRC-valid PAD slot.
+        seg.write_bytes(data[:64] + (data[-64:] * 63 if pad else b""))
+        record(epoch, 5, carry)
+        third = (root / "bb_seg_000003.wal").read_bytes()
+        assert struct.unpack_from("<QQ", third, 16) == (epoch, carry)
+        result = json.loads(sp.check_output([BIN / "bb_recover", "--dir", directory], timeout=5))
+        assert result["unique_telemetry_records"] == 15 and result["dup_seqs"] == 0
+
+
+def wait_stop_request(path, writer):
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        with path.open("rb") as f:
+            f.seek(32)
+            if f.read(4) == b"\x01\0\0\0":
+                return
+        assert writer.poll() is None
+        time.sleep(0.002)
+    pytest.fail("writer did not request producer shutdown")
+
+
+@pytest.mark.parametrize("scenario", ["delayed", "busy", "timeout"])
+def test_writer_only_stop(ring, scenario):
+    path, launch = ring
+    with TemporaryDirectory() as directory:
+        busy = scenario == "busy"
+        writer = launch("writer", "--dir", directory, "--mode", "none" if busy else "odirect",
+                        "--batch", "1" if busy else "64", "--exit-on-idle", "10000")
+        producer = launch("producer", "--continuous", "--rate", "200000" if busy else "5000")
+        wait_tail(path, 64, writer)
+        if not busy:
+            producer.send_signal(signal.SIGSTOP)
+            _, status = os.waitpid(producer.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(status)
+        start = time.monotonic()
+        writer.send_signal(signal.SIGINT if busy else signal.SIGTERM)
+        wait_stop_request(path, writer)
+        if scenario == "timeout":
+            out, err = writer.communicate(timeout=5)
+            assert writer.returncode == 1 and "shutdown timeout" in err
+            assert 1.9 <= time.monotonic() - start < 5
+            producer.send_signal(signal.SIGCONT)
+            p = finish(producer)
+            w = json.loads(out)
+            assert w["synchronized"] == w["written"] and w["pending"] == 0
+            strict(directory, w["synchronized"])
+            # If paused mid-push, the last record remains available to restart.
+            head, tail = counters(path)
+            assert head == p["enqueued"] and tail == w["synchronized"]
+            if head != tail:
+                finish(launch("writer", "--dir", directory, "--exit-on-idle", "0"))
+            strict(directory, head)
+            return
+        if not busy:
+            time.sleep(0.4)
+            assert writer.poll() is None
+            producer.send_signal(signal.SIGCONT)
+        p, w = finish(producer), finish(writer)
+        assert time.monotonic() - start < 5
+        n = p["enqueued"]
+        assert p["dropped"] == 0 and w["synchronized"] == n
+        assert counters(path) == (n, n)
+        strict(directory, n)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_retention_empty_restart(ring, mode):
+    _, launch = ring
+    with TemporaryDirectory(dir=os.getenv("BB_EXT4_DIR") if mode == "odirect" else "/dev/shm") as directory:
+        args = ("writer", "--dir", directory, "--max-segments", "1", "--mode", mode,
+                "--exit-on-idle", "0")
+        finish(launch("producer", "--count", "10"))
+        finish(launch(*args))
+        root = Path(directory)
+        old = root / "bb_seg_000001.wal"
+        original = old.read_bytes()
+        assert finish(launch(*args, "--accept-completed"))["written"] == 0
+        assert old.read_bytes() == original
+        strict(directory, 10)
+        finish(launch("producer", "--count", "7"))
+        assert finish(launch(*args))["synchronized"] == 7
+        assert not old.exists() and len(list(root.glob("*.wal"))) == 1
+        strict(directory, 7)
+
+
+def test_numbered_discarded_evidence():
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        root = Path(directory)
+        wal = root / "bb_seg_000001.wal"
+        backup = Path(str(wal) + ".discarded")
+        backup.write_bytes(b"original")
+        one = Path(str(backup) + ".1")
+        one.write_bytes(b"second")
+        link = Path(str(backup) + ".2")
+        link.symlink_to(one)
+        for suffix, data in enumerate((b"tail A", b"tail B"), 3):
+            wal.write_bytes(data)
+            r = sp.run([BIN / "bb_recover", "--dir", directory, "--crash-tolerant",
+                        "--repair"], capture_output=True, timeout=5)
+            assert r.returncode == 2 and wal.read_bytes() == b""
+            assert backup.read_bytes() == b"original" and one.read_bytes() == b"second"
+            assert link.is_symlink()
+            assert Path(str(backup) + f".{suffix}").read_bytes() == data
+        assert Path(str(backup) + ".3").read_bytes() == b"tail A"
+
+
+@pytest.mark.parametrize("empty", ["header", "pad", "neither"])
+def test_retention_two_slots(ring, empty):
+    _, launch = ring
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+
+        def record(n):
+            finish(launch("producer", "--count", str(n)))
+            finish(launch("writer", "--dir", directory, "--mode", "odirect",
+                          "--max-segments", "2", "--exit-on-idle", "0"))
+
+        record(10)
+        record(3)
+        second = root / "bb_seg_000002.wal"
+        data = second.read_bytes()
+        if empty != "neither":
+            second.write_bytes(data[:64] + (data[-64:] * 63 if empty == "pad" else b""))
+        record(7)
+        expected = 10 if empty == "neither" else 17
+        survivor = 2 if empty == "neither" else 1
+        assert sorted(p.name for p in root.glob("*.wal")) == [
+            f"bb_seg_{survivor:06}.wal", "bb_seg_000003.wal"]
+        r = json.loads(sp.check_output([BIN / "bb_recover", "--dir", directory], timeout=5))
+        assert r["valid_records"] == r["unique_telemetry_records"] == expected

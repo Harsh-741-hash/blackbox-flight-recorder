@@ -1,0 +1,60 @@
+# Top-level Makefile for blackbox-flight-recorder
+# Target / Pi build stays gcc-only (C11, strict warnings).
+CC       ?= gcc
+CFLAGS   ?= -std=c11 -Wall -Wextra -Werror -O2 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE
+CPPFLAGS ?= -Iinclude
+LDLIBS   ?= -lrt -pthread -lm
+
+BUILD_DIR := build
+CORE_OBJS := $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/shm_ring.o $(BUILD_DIR)/wal_io.o $(BUILD_DIR)/recover_core.o
+BINS      := $(BUILD_DIR)/bb_producer $(BUILD_DIR)/bb_writer $(BUILD_DIR)/bb_naive_writer $(BUILD_DIR)/bb_recover
+
+.PHONY: all test sanitizers clean chaos-smoke chaos-check
+
+all: $(BUILD_DIR) $(CORE_OBJS) $(BINS)
+	$(MAKE) -C tests all
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/crc32c.o: src/crc32c.c include/crc32c.h include/bb_config.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/shm_ring.o: src/shm_ring.c include/shm_ring.h include/wal_format.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/wal_io.o: src/wal_io.c include/wal_io.h include/recover_core.h include/wal_format.h include/crc32c.h include/latency_hist.h include/bb_config.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/recover_core.o: src/recover_core.c include/recover_core.h include/wal_io.h include/wal_format.h include/crc32c.h include/bb_config.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/bb_writer: src/bb_writer.c $(CORE_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) src/bb_writer.c $(CORE_OBJS) -o $@ $(LDLIBS)
+
+$(BUILD_DIR)/bb_naive_writer: src/bb_naive_writer.c $(CORE_OBJS) include/latency_hist.h include/bb_parse.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) src/bb_naive_writer.c $(CORE_OBJS) -o $@ $(LDLIBS)
+
+$(BUILD_DIR)/bb_producer: src/bb_producer.c $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/shm_ring.o include/latency_hist.h include/bb_parse.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) src/bb_producer.c $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/shm_ring.o -o $@ $(LDLIBS)
+
+$(BUILD_DIR)/bb_recover: src/bb_recover.c $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/wal_io.o $(BUILD_DIR)/recover_core.o include/bb_parse.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) src/bb_recover.c $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/wal_io.o $(BUILD_DIR)/recover_core.o -o $@ $(LDLIBS)
+
+test: all
+	$(MAKE) -C tests test
+
+sanitizers: all
+	$(MAKE) -C tests sanitizers
+
+clean:
+	rm -rf $(BUILD_DIR)
+	$(MAKE) -C tests clean
+
+chaos-smoke: all
+	python3 chaos/fault_inject.py
+
+chaos-check: all
+	bash -n chaos/f6_dm_flakey.sh
+	bash chaos/f6_dm_flakey.sh --check
+	python3 -m pytest -q tests/test_chaos.py

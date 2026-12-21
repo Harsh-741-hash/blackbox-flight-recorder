@@ -1,0 +1,17 @@
+# Example only. Replace the account and absolute paths before deployment.
+[Unit]
+Description=Black-box telemetry producer
+Requires=bb_writer.service
+After=bb_writer.service
+
+[Service]
+Type=simple
+User=REPLACE_USER
+ExecStart=/REPLACE_BIN/bb_producer --name /bb_ring --cpu 0 --rate 10000 --continuous
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

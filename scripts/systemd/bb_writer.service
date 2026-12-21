@@ -1,0 +1,16 @@
+# Example only. Replace the account and absolute paths before deployment.
+[Unit]
+Description=Black-box telemetry writer
+Before=bb_producer.service
+
+[Service]
+Type=simple
+User=REPLACE_USER
+ExecStart=/REPLACE_BIN/bb_writer --name /bb_ring --cpu 1 --dir /REPLACE_WAL --mode fdatasync-batch --sync-ms 100 --exit-on-idle 0
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
