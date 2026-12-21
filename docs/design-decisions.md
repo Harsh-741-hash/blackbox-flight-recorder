@@ -1,6 +1,6 @@
 # Why the recorder works this way
 
-[README](../README.md) · [Architecture](architecture.md) · [WAL format](format.md) · [Measurements](../results/eval_summary.csv)
+[README](../README.md) · [Architecture](architecture.md) · [WAL format](format.md) · [Measurements](../results/eval_summary_v2.csv)
 
 ## Keep the producer running during a storage stall
 
