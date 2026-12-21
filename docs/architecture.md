@@ -65,9 +65,9 @@ Verified directly against `src/wal_io.c` and `src/bb_writer.c`:
 | Mode | Underlying Sync Syscall | When SHM `tail` Advances | When Durable Counters / Oracle Advance | Buffered Unsynced Window |
 |---|---|---|---|---|
 | `none` | None during append; `fdatasync()` on segment seal only | After `write()` completes | Immediately after `write()` (records **write-return** only, not power-loss durable) | Unbounded until seal/OS writeback |
-| `fdatasync-batch` | Periodic `fdatasync()` (`bb_fdatasync_retry`) every `--sync-ms` | After `write()` completes (rolled back only if an immediate due `fdatasync()` fails) | After `fdatasync()` succeeds | Up to `--sync-ms` of written-but-unsynced data |
+| `fdatasync-batch` | Periodic `fdatasync()` (`bb_fdatasync_retry`) every `--sync-ms` | After `write()` completes (rolled back only if an immediate due `fdatasync()` fails) | After `fdatasync()` succeeds | Nominal synchronization interval of `--sync-ms`. Actual unsynchronized exposure may be longer during scheduling delays, I/O stalls, or synchronization failures. |
 | `fsync-every` *(CLI name)* | **`fdatasync()` (`bb_fdatasync_retry`) after every submitted batch** (not `fsync()`) | After `write()` + `fdatasync()` complete (rolled back on `fdatasync()` failure) | After `fdatasync()` succeeds | Current in-flight batch only |
-| `odirect` | `4096 B` aligned `O_DIRECT` `write()` + `fdatasync()` | **Only after** both `write()` and `fdatasync()` succeed | After `fdatasync()` succeeds | None in userspace staging (`skip = staged_count`) |
+| `odirect` | `4096 B` aligned `O_DIRECT` `write()` + `fdatasync()` | **Only after** both `write()` and `fdatasync()` succeed | After `fdatasync()` succeeds | Staged records remain unacknowledged in SHM until the aligned write and required `fdatasync()` complete successfully. Replay depends on the SHM mapping surviving. |
 | `naive` *(baseline)* | None (`fwrite()` + `fflush()` only) | After `fwrite()` + `fflush()` | Records `fflush()`-return only; no CRC, no seal | Unbounded |
 
 *Note on OS power loss:* If the entire machine loses power, the volatile POSIX SHM ring disappears. Only data actually persisted to non-volatile storage before power loss can be recovered. Process-kill (`SIGKILL`) tests do not lose the OS page cache.

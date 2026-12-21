@@ -33,25 +33,28 @@ test: all
 	./test_recover
 	./test_crashsim
 
+UBSAN_FLAGS := -fno-sanitize-recover=undefined
+UBSAN_ENV   := UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+
 sanitizers:
 	mkdir -p $(SAN_DIR)
-	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined $(UBSAN_FLAGS) -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
 		test_crc32c.c ../src/crc32c.c -o $(SAN_DIR)/test_crc32c_asan $(LDLIBS)
-	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined $(UBSAN_FLAGS) -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
 		test_hist.c -o $(SAN_DIR)/test_hist_asan $(LDLIBS)
-	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined $(UBSAN_FLAGS) -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
 		test_shm_ring.c ../src/shm_ring.c ../src/crc32c.c -o $(SAN_DIR)/test_shm_ring_asan $(LDLIBS)
-	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined $(UBSAN_FLAGS) -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
 		test_recover.c ../src/recover_core.c ../src/wal_io.c ../src/crc32c.c ../src/shm_ring.c -o $(SAN_DIR)/test_recover_asan $(LDLIBS)
-	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread,undefined -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread,undefined $(UBSAN_FLAGS) -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE $(CPPFLAGS) \
 		test_shm_ring.c ../src/shm_ring.c ../src/crc32c.c -o $(SAN_DIR)/test_shm_ring_tsan $(LDLIBS)
-	$(SAN_DIR)/test_crc32c_asan
-	$(SAN_DIR)/test_hist_asan
-	$(SAN_DIR)/test_shm_ring_asan --name /bb_asan_ring --count 500000
-	$(SAN_DIR)/test_recover_asan
-	$(CC) $(CFLAGS) -O1 -g -fsanitize=address,undefined $(CPPFLAGS) $(SIM_SRC) -o $(SAN_DIR)/test_crashsim_asan $(LDLIBS)
-	$(SAN_DIR)/test_crashsim_asan
-	$(SAN_DIR)/test_shm_ring_tsan --name /bb_tsan_ring --count 1000000
+	$(UBSAN_ENV) $(SAN_DIR)/test_crc32c_asan
+	$(UBSAN_ENV) $(SAN_DIR)/test_hist_asan
+	$(UBSAN_ENV) $(SAN_DIR)/test_shm_ring_asan --name /bb_asan_ring --count 500000
+	$(UBSAN_ENV) $(SAN_DIR)/test_recover_asan
+	$(CC) $(CFLAGS) -O1 -g -fsanitize=address,undefined $(UBSAN_FLAGS) $(CPPFLAGS) $(SIM_SRC) -o $(SAN_DIR)/test_crashsim_asan $(LDLIBS)
+	$(UBSAN_ENV) $(SAN_DIR)/test_crashsim_asan
+	$(UBSAN_ENV) $(SAN_DIR)/test_shm_ring_tsan --name /bb_tsan_ring --count 1000000
 
 clean:
 	rm -f $(TEST_BINS)

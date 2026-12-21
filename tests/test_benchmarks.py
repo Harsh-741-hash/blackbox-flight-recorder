@@ -501,12 +501,30 @@ def test_hist_timeout_trial_row_has_no_fabricated_percentiles(tmp_path):
 
 
 def test_public_plot_data_and_figures_from_tracked_json(tmp_path):
+    import os
+    import struct
     plot_data = ROOT / "results" / "plot_data.json"
     assert plot_data.is_file(), "tracked results/plot_data.json must exist for clean-checkout plotting"
     pdata = json.loads(plot_data.read_text(encoding="utf-8"))
     assert pdata["schema_version"] == 1
+    assert pdata["hist_range_limit_ms"] > 4294.96
+    # Verify expected experiment identities & histogram censoring metadata
+    e1_modes = {r["mode_id"] for r in pdata["e1"]}
+    assert {"none", "fdatasync-100ms", "fdatasync-10ms", "fsync-batch64", "odirect-10ms", "naive"} <= e1_modes
     assert any(r["mode_id"] == "fsync-batch64" and r["p99_overflow"] for r in pdata["e1"])
-    pytest.importorskip("matplotlib")
+    assert any(r["mode_id"] == "odirect-10ms" and r["p99_overflow"] for r in pdata["e1"])
+    assert {r["mode"] for r in pdata["f6"]} == {"none", "naive", "batch100", "odirect"}
+    assert len(pdata["e1b"]) > 0
+    assert pdata["e2"]["parity_ok"] is True
+    assert len(pdata["e4_samples"]) > 0
+
+    require_plot = os.environ.get("BB_REQUIRE_PLOTTING") == "1" or os.environ.get("CI") == "true"
+    if require_plot:
+        import matplotlib  # must fail loudly in CI rather than silently skip
+    else:
+        pytest.importorskip("matplotlib")
+
+    import matplotlib.image as mpimg
     import plot_graphs as pg
     out = tmp_path / "figs"
     out.mkdir()
@@ -520,4 +538,12 @@ def test_public_plot_data_and_figures_from_tracked_json(tmp_path):
         "e2_crc32c_speedup.png",
         "e3_e4_resilience_soak.png",
     ):
-        assert (out / name).is_file() and (out / name).stat().st_size > 10_000
+        p = out / name
+        assert p.is_file(), f"missing rendered figure {name}"
+        raw = p.read_bytes()
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", f"{name} is not a valid PNG"
+        assert raw[12:16] == b"IHDR", f"{name} missing PNG IHDR chunk"
+        width, height = struct.unpack(">II", raw[16:24])
+        assert width >= 800 and height >= 400, f"{name} unexpected dimensions {width}x{height}"
+        arr = mpimg.imread(str(p))
+        assert float(arr.std()) > 0.05, f"{name} appears blank (std={arr.std()})"
