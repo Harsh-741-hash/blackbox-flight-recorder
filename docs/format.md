@@ -1,16 +1,15 @@
 # WAL Binary Format (`BBWAL001`)
 
-> Generated automatically by `scripts/gen_format_doc.py` from real `bb_producer` + `bb_writer` output.
-> Source definitions: `include/wal_format.h` (verified at compile time with `_Static_assert`).
+`scripts/gen_format_doc.py` generates this page from a log written by `bb_producer` and `bb_writer`. The structs are in `include/wal_format.h`, and the build checks their sizes and offsets.
 
 ## Overview
 
-- **Endianness:** Little-endian (`#error` on big-endian hosts).
-- **Segment naming:** `bb_seg_%06u.wal` (ordered strictly by `segment_id`, starting at `1`).
-- **Block alignment:** `4096` bytes (`BB_SECTOR_ALIGN`), `64` records per block (`BB_RECORDS_PER_BLOCK`).
-- **Fixed record size:** `64` bytes (`BB_RECORD_SIZE`) for both the segment header and every record slot.
-- **Integrity:** Castagnoli CRC-32C (`0x82F63B78` reflected polynomial), covering bytes `[0..59]` and stored at bytes `[60..63]`.
-- **Append-only:** Block 0 (the segment header) is written once and never rewritten in place.
+- All values are little-endian. The code does not build on big-endian machines.
+- Segment files are named `bb_seg_%06u.wal`. Their order comes from `segment_id`, which starts at 1.
+- A block is 4096 bytes (`BB_SECTOR_ALIGN`) and holds 64 records.
+- The segment header and every record take 64 bytes (`BB_RECORD_SIZE`).
+- Bytes 60..63 hold a CRC-32C of bytes 0..59. The reflected polynomial is `0x82F63B78`.
+- The writer never goes back to change block 0, which holds the segment header.
 
 ---
 
@@ -100,7 +99,7 @@ Record 1 decoded:
 
 ## Alignment `PAD` Record (`BB_EVT_PAD = 5`)
 
-In `odirect` mode, every write must be a multiple of `4096` bytes (`64` records). Rather than rewriting a partial block in place (which would risk corrupting previously synced data on power loss), `bb_writer` fills remaining slots in the current 4 KiB block with valid-CRC `PAD` records (`event_type = 5`, `seq = 0`, zeroed payload) and advances to the next block boundary.
+In `odirect` mode every write must be a multiple of 4096 bytes, or 64 records. Rewriting a partial block could damage synced data if the power fails. The writer fills the rest of the 4 KiB block with `PAD` records and moves on to the next one. A `PAD` record has `event_type = 5`, `seq = 0`, an all-zero payload and a valid CRC.
 
 Source: *writer-generated O_DIRECT segment*.
 
@@ -133,4 +132,4 @@ Decoded:
 | All-zero 64 B slot followed by non-zero data | `3` (`CORRUPT`, `zero_hole`) | `3` (`CORRUPT`, `zero_hole`) | Stops at first zero (`exit 2`); tail discarded |
 | Bad magic / bad event type / bad CRC | `3` (`CORRUPT`, `crc_errors`) | `3` (`CORRUPT`, `crc_errors`) | Stops at first bad offset (`exit 2`); tail discarded |
 
-When `--repair` is passed with `--crash-tolerant`, `bb_recover` copies the discarded tail bytes to `bb_seg_<id>.wal.discarded`, truncates the final segment at `repair_offset`, calls `fdatasync(seg_fd)`, and calls `fsync(dir_fd)`. The repaired directory must then pass `STRICT` (`exit 0` or `2`, never `3`).
+With `--crash-tolerant --repair`, `bb_recover` copies the discarded tail to `bb_seg_<id>.wal.discarded`, cuts the final segment at `repair_offset`, and syncs the file and the directory. The repaired log should then pass strict recovery with exit code 0 or 2. Code 3 means corruption.
