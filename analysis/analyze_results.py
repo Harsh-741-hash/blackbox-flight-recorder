@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Aggregate Phase 5 raw JSONL records (+ Phase 4 F6 CI log) into results/eval_summary.csv.
+"""Aggregate Phase 5 raw JSONL records (+ Phase 4 F6 CI log) into results/eval_summary.csv
+and export a sanitized public results/plot_data.json for clean-checkout plotting.
 
 Evidence & statistics policy:
   - Raw JSONL files are never modified.
   - Reports per-run MEDIAN and [min, max] range across repetitions (never averages percentiles).
+  - Evaluates histogram overflow per run using bb_hist_quantile()'s rank calculation
+    (target = max(1, int(q * count)); censored if target > count - overflow_count or val >= 2^32 ns).
+  - Never reports an overflow fallback max_ns as an exact percentile.
+  - Preserves valid in-range percentiles and explicitly flags mixed-censoring aggregates.
   - Separates measured logical bytes, reconstructed/estimated logical bytes, and measured block-layer bytes.
   - Explicitly labels latency_kind: durable_commit vs write_return_only vs flush_return_only.
   - Explicitly labels experiment status: completed, timeout_60s_saturated, skipped_budget_protection, reused_ci_phase4.
@@ -16,6 +21,8 @@ from pathlib import Path
 import statistics
 
 RECORD_BYTES = 64
+HIST_RANGE_LIMIT_NS = 1 << 32  # 4,294,967,296 ns = 4,294.967296 ms
+HIST_RANGE_LIMIT_MS = HIST_RANGE_LIMIT_NS / 1e6
 TBW_ASSUMED_BYTES = 40_000_000_000_000  # illustrative 40 TB assumed consumer microSD
 
 
@@ -75,6 +82,91 @@ def latency_kind_for(mode_id):
     return "durable_commit"
 
 
+def quantile_overflowed(value_ns, q, count=None, overflow_count=None):
+    """Determine whether a single run's quantile estimate is overflow-censored.
+
+    Follows include/latency_hist.h::bb_hist_quantile():
+      - target = max(1, int(q * count))
+      - lands in overflow iff target > (count - overflow_count)
+      - also censored if value_ns >= BB_HIST_RANGE_LIMIT (2^32 ns), which handles
+        legacy JSONL sub-histograms (e.g., write_ret) where overflow_count was omitted.
+    """
+    if value_ns is None:
+        return False
+    if count is not None and overflow_count is not None and count > 0:
+        target = int(q * float(count))
+        if target == 0:
+            target = 1
+        in_range = max(0, int(count) - int(overflow_count))
+        if target > in_range:
+            return True
+    return int(value_ns) >= HIST_RANGE_LIMIT_NS
+
+
+def classify_quantile_series(entries):
+    """Aggregate per-run quantile dicts into (value_ms_or_None, status_str).
+
+    Each entry is {"value_ns": int|None, "q": float, "count": int|None,
+                   "overflow_count": int|None, "max_ns": int|None}.
+
+    Status values (machine-readable):
+      - ""                      : not applicable / no data
+      - "in_range"              : all runs in histogram range [0, 2^32) ns
+      - "overflow_censored"     : all runs overflowed; value_ms left empty (lower bound is 4294.967 ms)
+      - "mixed_XofN_overflow"   : some runs in range and some overflowed.
+                                  If the true order-statistic median is strictly determined by
+                                  in-range values (e.g. 2/3 in-range, 1/3 >= 2^32 ns), return that
+                                  exact median; otherwise leave value_ms empty.
+    """
+    present = [e for e in entries if e.get("value_ns") is not None]
+    if not present:
+        return None, ""
+    n = len(present)
+    in_range_vals = []
+    ovf_count = 0
+    for e in present:
+        is_ovf = quantile_overflowed(
+            e["value_ns"], e["q"], e.get("count"), e.get("overflow_count")
+        )
+        if is_ovf:
+            ovf_count += 1
+        else:
+            in_range_vals.append(e["value_ns"] / 1e6)
+
+    if ovf_count == 0:
+        return statistics.median(in_range_vals), "in_range"
+    if ovf_count == n:
+        return None, "overflow_censored"
+
+    # Mixed censoring: compute exact median ONLY if both middle ranks fall in-range.
+    # Since every censored value is >= HIST_RANGE_LIMIT_MS > every in-range value,
+    # sorting with +inf placeholders yields an exact median iff the middle element(s) are finite.
+    extended = sorted(in_range_vals) + [float("inf")] * ovf_count
+    status = f"mixed_{ovf_count}of{n}_overflow"
+    if n % 2 == 1:
+        m = extended[n // 2]
+        return (m if m != float("inf") else None), status
+    lo = extended[n // 2 - 1]
+    hi = extended[n // 2]
+    if lo != float("inf") and hi != float("inf"):
+        return 0.5 * (lo + hi), status
+    return None, status
+
+
+def _e1_series(sub, val_key, q, count_key=None, ovf_key=None, max_key=None):
+    out = []
+    for r in sub:
+        w = r["writer"]
+        out.append({
+            "value_ns": w.get(val_key),
+            "q": q,
+            "count": w.get(count_key) if count_key else None,
+            "overflow_count": w.get(ovf_key) if ovf_key else None,
+            "max_ns": w.get(max_key) if max_key else None,
+        })
+    return out
+
+
 def build_rows(raw_dir, f6_log=None):
     rows = []
     state_path = Path(raw_dir) / "state.json"
@@ -100,6 +192,7 @@ def build_rows(raw_dir, f6_log=None):
                 "latency_kind": "n/a",
                 "evidence_type": "pi_microsd_ext4",
                 "trials": len(sub),
+                "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
                 "logical_bytes_measured": 0,
                 "logical_bytes_estimated": est_log,
                 "block_bytes_measured": blk_b,
@@ -118,43 +211,66 @@ def build_rows(raw_dir, f6_log=None):
         drops = [r["producer"]["dropped"] for r in sub]
         log_b = [r["logical_bytes"] for r in sub]
         blk_b = [r["block_bytes"] for r in sub]
-        wamp = [r["write_amp"] for r in sub if r["write_amp"] is not None]
+        wamp = [r["write_amp"] for r in sub if r.get("write_amp") is not None]
+
+        c50 = c99 = c999 = None
+        c50_s = c99_s = c999_s = ""
+        wr50 = wr99 = wr999 = None
+        wr50_s = wr99_s = wr999_s = ""
+        fl50 = fl99 = fl999 = None
+        fl50_s = fl99_s = fl999_s = ""
+        c_max_med = c_max_max = None
+        fl_max_med = None
+        ovf_runs = 0
+
         if m == "naive":
-            c50, c99, c999 = [], [], []
-            wr50, wr99, wr999 = [], [], []
-            fl50 = [r["writer"]["fflush_p50_ns"] / 1e6 for r in sub]
-            fl99 = [r["writer"]["fflush_p99_ns"] / 1e6 for r in sub]
-            fl999 = [r["writer"]["fflush_p999_ns"] / 1e6 for r in sub]
+            fl50, fl50_s = classify_quantile_series(_e1_series(sub, "fflush_p50_ns", 0.50, "committed", "fflush_overflow", "fflush_max_ns"))
+            fl99, fl99_s = classify_quantile_series(_e1_series(sub, "fflush_p99_ns", 0.99, "committed", "fflush_overflow", "fflush_max_ns"))
+            fl999, fl999_s = classify_quantile_series(_e1_series(sub, "fflush_p999_ns", 0.999, "committed", "fflush_overflow", "fflush_max_ns"))
             ovf = [r["writer"]["fflush_overflow"] for r in sub]
+            ovf_runs = sum(1 for v in ovf if v > 0)
+            fl_maxes = [r["writer"]["fflush_max_ns"] / 1e6 for r in sub if r["writer"].get("fflush_max_ns") is not None]
+            fl_max_med = med(fl_maxes)
             seal = []
             pad_pct = 0.0
             note = "per-run median (3 reps); naive reports fflush()-return latency only (weak ref, not durable)"
         elif m == "none":
-            c50, c99, c999 = [], [], []
-            wr50 = [r["writer"]["write_ret_p50_ns"] / 1e6 for r in sub]
-            wr99 = [r["writer"]["write_ret_p99_ns"] / 1e6 for r in sub]
-            wr999 = [r["writer"]["commit_p999_ns"] / 1e6 for r in sub]
-            fl50, fl99, fl999 = [], [], []
+            wr50, wr50_s = classify_quantile_series(_e1_series(sub, "write_ret_p50_ns", 0.50, "committed", "commit_overflow", "commit_max_ns"))
+            wr99, wr99_s = classify_quantile_series(_e1_series(sub, "write_ret_p99_ns", 0.99, "committed", "commit_overflow", "commit_max_ns"))
+            wr999, wr999_s = classify_quantile_series(_e1_series(sub, "commit_p999_ns", 0.999, "committed", "commit_overflow", "commit_max_ns"))
             ovf = [r["writer"]["commit_overflow"] for r in sub]
+            ovf_runs = sum(1 for v in ovf if v > 0)
+            c_maxes = [r["writer"]["commit_max_ns"] / 1e6 for r in sub if r["writer"].get("commit_max_ns") is not None]
+            c_max_med = med(c_maxes)
+            c_max_max = max(c_maxes) if c_maxes else None
             seal = [r["writer"]["seal_max_ns"] / 1e6 for r in sub]
             tot_recs = sum(r["writer"]["committed"] + r["writer"]["pad_records"] for r in sub)
             tot_pad = sum(r["writer"]["pad_records"] for r in sub)
             pad_pct = (100.0 * tot_pad / tot_recs) if tot_recs > 0 else 0.0
             note = "per-run median (3 reps); write-return only (not durable on power loss); durable commit fields left empty"
         else:
-            c50 = [r["writer"]["commit_p50_ns"] / 1e6 for r in sub]
-            c99 = [r["writer"]["commit_p99_ns"] / 1e6 for r in sub]
-            c999 = [r["writer"]["commit_p999_ns"] / 1e6 for r in sub]
-            wr50 = [r["writer"]["write_ret_p50_ns"] / 1e6 for r in sub]
-            wr99 = [r["writer"]["write_ret_p99_ns"] / 1e6 for r in sub]
-            wr999 = []
-            fl50, fl99, fl999 = [], [], []
+            c50, c50_s = classify_quantile_series(_e1_series(sub, "commit_p50_ns", 0.50, "committed", "commit_overflow", "commit_max_ns"))
+            c99, c99_s = classify_quantile_series(_e1_series(sub, "commit_p99_ns", 0.99, "committed", "commit_overflow", "commit_max_ns"))
+            c999, c999_s = classify_quantile_series(_e1_series(sub, "commit_p999_ns", 0.999, "committed", "commit_overflow", "commit_max_ns"))
+            wr50, wr50_s = classify_quantile_series(_e1_series(sub, "write_ret_p50_ns", 0.50, "committed"))
+            wr99, wr99_s = classify_quantile_series(_e1_series(sub, "write_ret_p99_ns", 0.99, "committed"))
             ovf = [r["writer"]["commit_overflow"] for r in sub]
+            ovf_runs = sum(1 for v in ovf if v > 0)
+            c_maxes = [r["writer"]["commit_max_ns"] / 1e6 for r in sub if r["writer"].get("commit_max_ns") is not None]
+            c_max_med = med(c_maxes)
+            c_max_max = max(c_maxes) if c_maxes else None
             seal = [r["writer"]["seal_max_ns"] / 1e6 for r in sub]
             tot_recs = sum(r["writer"]["committed"] + r["writer"]["pad_records"] for r in sub)
             tot_pad = sum(r["writer"]["pad_records"] for r in sub)
             pad_pct = (100.0 * tot_pad / tot_recs) if tot_recs > 0 else 0.0
-            note = "per-run median (3 reps); seal spike reported separately"
+            if ovf_runs > 0:
+                note = (
+                    f"per-run median (3 reps); histogram overflow in {ovf_runs}/{len(sub)} runs "
+                    f"(limit={HIST_RANGE_LIMIT_MS:.3f} ms); censored percentiles left empty; see commit_max_ms_* and *_status"
+                )
+            else:
+                note = "per-run median (3 reps); seal spike reported separately"
+
         rows.append({
             "experiment": "E1",
             "mode": m,
@@ -162,23 +278,37 @@ def build_rows(raw_dir, f6_log=None):
             "latency_kind": latency_kind_for(m),
             "evidence_type": "pi_microsd_ext4",
             "trials": len(sub),
+            "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
             "offered_evps_med": fmt(med(p_off), 1),
             "enqueued_evps_med": fmt(med(p_enq), 1),
             "committed_evps_med": fmt(med(w_evps), 1),
             "committed_evps_min": fmt(min(w_evps), 1),
             "committed_evps_max": fmt(max(w_evps), 1),
             "drops_total": sum(drops),
-            "commit_p50_ms_med": fmt(med(c50), 3),
-            "commit_p99_ms_med": fmt(med(c99), 3),
-            "commit_p999_ms_med": fmt(med(c999), 3),
-            "write_ret_p50_ms_med": fmt(med(wr50), 3),
-            "write_ret_p99_ms_med": fmt(med(wr99), 3),
-            "write_ret_p999_ms_med": fmt(med(wr999), 3),
-            "fflush_p50_ms_med": fmt(med(fl50), 3),
-            "fflush_p99_ms_med": fmt(med(fl99), 3),
-            "fflush_p999_ms_med": fmt(med(fl999), 3),
+            "commit_p50_ms_med": fmt(c50, 3),
+            "commit_p50_status": c50_s,
+            "commit_p99_ms_med": fmt(c99, 3),
+            "commit_p99_status": c99_s,
+            "commit_p999_ms_med": fmt(c999, 3),
+            "commit_p999_status": c999_s,
+            "commit_max_ms_med": fmt(c_max_med, 3),
+            "commit_max_ms_max": fmt(c_max_max, 3),
+            "write_ret_p50_ms_med": fmt(wr50, 3),
+            "write_ret_p50_status": wr50_s,
+            "write_ret_p99_ms_med": fmt(wr99, 3),
+            "write_ret_p99_status": wr99_s,
+            "write_ret_p999_ms_med": fmt(wr999, 3),
+            "write_ret_p999_status": wr999_s,
+            "fflush_p50_ms_med": fmt(fl50, 3),
+            "fflush_p50_status": fl50_s,
+            "fflush_p99_ms_med": fmt(fl99, 3),
+            "fflush_p99_status": fl99_s,
+            "fflush_p999_ms_med": fmt(fl999, 3),
+            "fflush_p999_status": fl999_s,
+            "fflush_max_ms_med": fmt(fl_max_med, 3),
             "seal_max_ms_med": fmt(med(seal), 3),
             "overflow_total": sum(ovf),
+            "commit_overflow_runs": ovf_runs,
             "logical_bytes_measured": sum(log_b),
             "logical_bytes_estimated": 0,
             "block_bytes_measured": sum(blk_b),
@@ -206,7 +336,6 @@ def build_rows(raw_dir, f6_log=None):
             "write_amp_med": fmt(r["write_amp"], 3),
             "notes": f"2s short burst ramp (not indefinite steady-state); writer_elapsed_s={r['writer']['elapsed_s']}",
         })
-    # Record intentionally skipped E1b fsync-batch1 steps honestly
     for rate in (5000, 10000, 20000):
         rid = f"E1b-fsync-batch1-{rate}"
         if state.get("completed_runs", {}).get(rid, {}).get("status") == "skipped_budget_protection":
@@ -305,6 +434,10 @@ def build_rows(raw_dir, f6_log=None):
         p = r["producer"]
         rec = r.get("recover") or {}
         blk = r["block_bytes"]
+        c50, c50_s = classify_quantile_series([{"value_ns": w.get("commit_p50_ns"), "q": 0.50, "count": w.get("committed"), "overflow_count": w.get("commit_overflow"), "max_ns": w.get("commit_max_ns")}])
+        c99, c99_s = classify_quantile_series([{"value_ns": w.get("commit_p99_ns"), "q": 0.99, "count": w.get("committed"), "overflow_count": w.get("commit_overflow"), "max_ns": w.get("commit_max_ns")}])
+        c999, c999_s = classify_quantile_series([{"value_ns": w.get("commit_p999_ns"), "q": 0.999, "count": w.get("committed"), "overflow_count": w.get("commit_overflow"), "max_ns": w.get("commit_max_ns")}])
+        c_max_ms = (w["commit_max_ns"] / 1e6) if w.get("commit_max_ns") is not None else None
         rows.append({
             "experiment": "E4",
             "mode": "soak-600s-stress",
@@ -312,14 +445,21 @@ def build_rows(raw_dir, f6_log=None):
             "latency_kind": "durable_commit",
             "evidence_type": "pi_microsd_ext4",
             "trials": 1,
+            "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
             "offered_evps_med": fmt(p["offered"] / max(p["elapsed_s"], 1e-9), 1),
             "enqueued_evps_med": fmt(p["enqueued"] / max(p["elapsed_s"], 1e-9), 1),
             "committed_evps_med": fmt(w["committed_evps"], 1),
             "drops_total": p["dropped"],
-            "commit_p50_ms_med": fmt(w["commit_p50_ns"] / 1e6, 3),
-            "commit_p99_ms_med": fmt(w["commit_p99_ns"] / 1e6, 3),
-            "commit_p999_ms_med": fmt(w["commit_p999_ns"] / 1e6, 3),
+            "commit_p50_ms_med": fmt(c50, 3),
+            "commit_p50_status": c50_s,
+            "commit_p99_ms_med": fmt(c99, 3),
+            "commit_p99_status": c99_s,
+            "commit_p999_ms_med": fmt(c999, 3),
+            "commit_p999_status": c999_s,
+            "commit_max_ms_med": fmt(c_max_ms, 3),
+            "commit_max_ms_max": fmt(c_max_ms, 3),
             "overflow_total": w["commit_overflow"],
+            "commit_overflow_runs": 1 if w.get("commit_overflow", 0) > 0 else 0,
             "logical_bytes_measured": r["logical_bytes"],
             "logical_bytes_estimated": 0,
             "block_bytes_measured": blk,
@@ -335,15 +475,117 @@ def build_rows(raw_dir, f6_log=None):
     return rows
 
 
+def export_plot_data(raw_dir, f6_log=None):
+    """Export a compact, sanitized, tracked JSON dataset for clean-checkout plotting."""
+    raw_dir = Path(raw_dir)
+    e1_raw = load_jsonl(raw_dir / "e1.jsonl")
+    e1b_raw = load_jsonl(raw_dir / "e1b.jsonl")
+    e2_raw = load_jsonl(raw_dir / "e2.jsonl")
+    e4_raw = load_jsonl(raw_dir / "e4.jsonl")
+    f6_raw = parse_f6_ci_log(f6_log) if f6_log else []
+
+    e1_out = []
+    for r in e1_raw:
+        if "writer" not in r:
+            continue
+        w = r["writer"]
+        m = r["mode_id"]
+        if m == "naive":
+            val_key, ovf_key, max_key = "fflush_p99_ns", "fflush_overflow", "fflush_max_ns"
+        elif m == "none":
+            val_key, ovf_key, max_key = "write_ret_p99_ns", "commit_overflow", "commit_max_ns"
+        else:
+            val_key, ovf_key, max_key = "commit_p99_ns", "commit_overflow", "commit_max_ns"
+        p99_ns = w.get(val_key)
+        p99_ovf = quantile_overflowed(p99_ns, 0.99, w.get("committed"), w.get(ovf_key))
+        e1_out.append({
+            "mode_id": m,
+            "committed_evps": w["committed_evps"],
+            "latency_kind": latency_kind_for(m),
+            "p99_ms": round(p99_ns / 1e6, 3) if p99_ns is not None else None,
+            "p99_overflow": bool(p99_ovf),
+            "max_ms": round(w[max_key] / 1e6, 3) if w.get(max_key) is not None else None,
+            "overflow_count": int(w.get(ovf_key, 0)),
+        })
+
+    e1b_out = [
+        {
+            "mode_id": r["mode_id"],
+            "rate_req_evps": r["rate_req_evps"],
+            "committed_evps": r["writer"]["committed_evps"],
+        }
+        for r in e1b_raw
+    ]
+
+    e2_out = None
+    if e2_raw:
+        d = e2_raw[0]["result"]
+        e2_out = {
+            "sw_mbps": d["sw_mbps"],
+            "hw_mbps": d["hw_mbps"],
+            "sw_ns_per_rec": d["sw_ns_per_rec"],
+            "hw_ns_per_rec": d["hw_ns_per_rec"],
+            "speedup": d["speedup"],
+            "parity_ok": bool(d["parity_ok"]),
+        }
+
+    f6_summary = []
+    if f6_raw:
+        for m in ("none", "naive", "batch100", "odirect"):
+            sub = [t for t in f6_raw if t["mode"] == m]
+            if sub:
+                f6_summary.append({
+                    "mode": m,
+                    "trials": len(sub),
+                    "lost_pre_drop_sum": sum(t["lost_pre_drop"] for t in sub),
+                    "duplicates_sum": sum(t["duplicates"] for t in sub),
+                    "bad_records_sum": sum(t["bad_records"] for t in sub),
+                })
+
+    e4_samples = []
+    if e4_raw:
+        for s in e4_raw[0].get("samples", []):
+            e4_samples.append({
+                "t_s": s["t_s"],
+                "temp_c": s["temp_c"],
+                "block_bytes_so_far": s["block_bytes_so_far"],
+            })
+
+    return {
+        "schema_version": 1,
+        "hist_range_limit_ms": round(HIST_RANGE_LIMIT_MS, 6),
+        "provenance": {
+            "e1_e1b_e2_e4": "Raspberry Pi 5 microSD ext4 (E2 RAM only); Phase 5 accepted evidence",
+            "f6": "GitHub Actions ubuntu-latest ext4 dm-flakey drop_writes; commit 76b5001 run 50705863922",
+            "deviations": "E1 fsync-batch1 r0 timed out at 60s; r1/r2 and E1b skipped under 5.00 GB budget protection",
+        },
+        "e1": e1_out,
+        "e1b": e1b_out,
+        "e2": e2_out,
+        "f6": f6_summary,
+        "e4_samples": e4_samples,
+    }
+
+
 FIELDS = [
     "experiment", "mode", "status", "latency_kind", "evidence_type", "trials",
+    "hist_range_limit_ms",
     "offered_evps_med", "enqueued_evps_med", "committed_evps_med",
     "committed_evps_min", "committed_evps_max", "drops_total",
-    "commit_p50_ms_med", "commit_p99_ms_med", "commit_p999_ms_med",
-    "write_ret_p50_ms_med", "write_ret_p99_ms_med", "write_ret_p999_ms_med",
-    "fflush_p50_ms_med", "fflush_p99_ms_med", "fflush_p999_ms_med",
+    "commit_p50_ms_med", "commit_p50_status",
+    "commit_p99_ms_med", "commit_p99_status",
+    "commit_p999_ms_med", "commit_p999_status",
+    "commit_max_ms_med", "commit_max_ms_max",
+    "write_ret_p50_ms_med", "write_ret_p50_status",
+    "write_ret_p99_ms_med", "write_ret_p99_status",
+    "write_ret_p999_ms_med", "write_ret_p999_status",
+    "fflush_p50_ms_med", "fflush_p50_status",
+    "fflush_p99_ms_med", "fflush_p99_status",
+    "fflush_p999_ms_med", "fflush_p999_status",
+    "fflush_max_ms_med",
     "seal_max_ms_med",
-    "overflow_total", "logical_bytes_measured", "logical_bytes_estimated",
+    "overflow_total", "commit_overflow_runs",
+    "logical_bytes_measured", "logical_bytes_estimated",
     "block_bytes_measured", "write_amp_med", "pad_pct", "notes",
 ]
 
@@ -353,6 +595,7 @@ def main():
     parser.add_argument("--raw-dir", type=Path, required=True, help="dir containing e1/e1b/e2/e3/e4.jsonl")
     parser.add_argument("--f6-log", type=Path, help="saved Phase 4 GitHub Actions f6_trials.log")
     parser.add_argument("--out-csv", type=Path, default=Path("results/eval_summary.csv"))
+    parser.add_argument("--out-plot-data", type=Path, help="optional path to write sanitized plot_data.json")
     args = parser.parse_args()
 
     rows = build_rows(args.raw_dir, args.f6_log)
@@ -363,6 +606,12 @@ def main():
         for row in rows:
             writer.writerow(row)
     print(f"Wrote {len(rows)} rows to {args.out_csv}")
+
+    if args.out_plot_data:
+        pdata = export_plot_data(args.raw_dir, args.f6_log)
+        args.out_plot_data.parent.mkdir(parents=True, exist_ok=True)
+        args.out_plot_data.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"Wrote public plot dataset to {args.out_plot_data}")
 
 
 if __name__ == "__main__":

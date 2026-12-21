@@ -413,3 +413,111 @@ def test_run_e4_smoke_false_mocked_periodic_monitoring(tmp_path, monkeypatch):
     assert st.data["pending_runs"] == {}
     assert st.data["block_bytes_cumulative"] == 20 * 512
     assert st.data["logical_bytes_cumulative"] == 6464
+
+
+# ---------- Histogram overflow & censoring regression tests ----------
+
+def test_hist_overflow_zero():
+    assert ar.quantile_overflowed(100_000, 0.50, count=1000, overflow_count=0) is False
+    val, status = ar.classify_quantile_series([
+        {"value_ns": 100_000, "q": 0.50, "count": 1000, "overflow_count": 0, "max_ns": 500_000},
+        {"value_ns": 120_000, "q": 0.50, "count": 1000, "overflow_count": 0, "max_ns": 500_000},
+    ])
+    assert status == "in_range"
+    assert abs(val - 0.11) < 1e-9
+
+
+def test_hist_overflow_partial_p50_in_range_p99_censored():
+    # 1000 samples, 20 overflows -> in_range = 980. p50 target=500 <= 980 (ok), p99 target=990 > 980 (overflow).
+    assert ar.quantile_overflowed(50_000_000, 0.50, count=1000, overflow_count=20) is False
+    assert ar.quantile_overflowed(4_500_000_000, 0.99, count=1000, overflow_count=20) is True
+
+
+def test_hist_overflow_exact_boundary():
+    lim = ar.HIST_RANGE_LIMIT_NS
+    # Below limit and rank in-range -> not overflowed
+    assert ar.quantile_overflowed(lim - 1, 0.99, count=1000, overflow_count=0) is False
+    # At exact limit -> overflowed even if overflow_count omitted
+    assert ar.quantile_overflowed(lim, 0.99, count=1000, overflow_count=None) is True
+
+
+def test_hist_overflow_all_requested_censored():
+    val, status = ar.classify_quantile_series([
+        {"value_ns": 4_739_417_000, "q": 0.50, "count": 206107, "overflow_count": 121600, "max_ns": 4_739_417_000},
+        {"value_ns": 4_699_388_000, "q": 0.50, "count": 205638, "overflow_count": 121904, "max_ns": 4_699_388_000},
+        {"value_ns": 4_733_321_000, "q": 0.50, "count": 205018, "overflow_count": 121792, "max_ns": 4_733_321_000},
+    ])
+    assert val is None
+    assert status == "overflow_censored"
+
+
+def test_hist_max_equal_valid_percentile_not_overflow():
+    # Equal to max_ns does NOT imply overflow when overflow_count == 0 and value < 2^32 ns
+    assert ar.quantile_overflowed(381_195_000, 0.999, count=500000, overflow_count=0) is False
+
+
+def test_hist_mixed_reps_exact_median_preserved():
+    # Like E1 odirect-10ms p50: 2/3 in-range, 1/3 overflow -> true median is strictly determined by in-range values.
+    val, status = ar.classify_quantile_series([
+        {"value_ns": 4_160_750_000, "q": 0.50, "count": 221695, "overflow_count": 48803, "max_ns": 4_678_368_000},
+        {"value_ns": 4_160_750_000, "q": 0.50, "count": 211263, "overflow_count": 56023, "max_ns": 4_625_685_000},
+        {"value_ns": 4_382_256_000, "q": 0.50, "count": 216255, "overflow_count": 124032, "max_ns": 4_382_256_000},
+    ])
+    assert status == "mixed_1of3_overflow"
+    assert abs(val - 4160.75) < 1e-6
+
+
+def test_hist_mixed_reps_ambiguous_median_empty():
+    # 1/3 in-range, 2/3 overflow -> median falls in censored tail -> must return None
+    val, status = ar.classify_quantile_series([
+        {"value_ns": 1_000_000_000, "q": 0.50, "count": 1000, "overflow_count": 0, "max_ns": 1_000_000_000},
+        {"value_ns": 4_500_000_000, "q": 0.50, "count": 1000, "overflow_count": 600, "max_ns": 4_500_000_000},
+        {"value_ns": 4_600_000_000, "q": 0.50, "count": 1000, "overflow_count": 600, "max_ns": 4_600_000_000},
+    ])
+    assert status == "mixed_2of3_overflow"
+    assert val is None
+
+
+def test_hist_missing_measurements_empty():
+    val, status = ar.classify_quantile_series([
+        {"value_ns": None, "q": 0.50, "count": 0, "overflow_count": 0, "max_ns": None},
+    ])
+    assert val is None
+    assert status == ""
+
+
+def test_hist_timeout_trial_row_has_no_fabricated_percentiles(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "e1.jsonl").write_text(json.dumps({
+        "mode_id": "fsync-batch1", "status": "timeout_60s_saturated",
+        "logical_bytes": 1200000, "block_bytes": 306475008, "write_amp": 255.4,
+    }) + "\n")
+    rows = ar.build_rows(raw)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "timeout_60s_saturated"
+    assert rows[0]["latency_kind"] == "n/a"
+    assert rows[0].get("commit_p50_ms_med", "") == ""
+
+
+def test_public_plot_data_and_figures_from_tracked_json(tmp_path):
+    plot_data = ROOT / "results" / "plot_data.json"
+    assert plot_data.is_file(), "tracked results/plot_data.json must exist for clean-checkout plotting"
+    pdata = json.loads(plot_data.read_text(encoding="utf-8"))
+    assert pdata["schema_version"] == 1
+    assert any(r["mode_id"] == "fsync-batch64" and r["p99_overflow"] for r in pdata["e1"])
+    pytest.importorskip("matplotlib")
+    import plot_graphs as pg
+    out = tmp_path / "figs"
+    out.mkdir()
+    pg.plot_e1(pdata["e1"], out, limit_ms=pdata["hist_range_limit_ms"])
+    pg.plot_e1b(pdata["e1b"], out)
+    pg.plot_e2(pdata["e2"], out)
+    pg.plot_e3_e4(pdata["f6"], pdata["e4_samples"], out)
+    for name in (
+        "e1_throughput_latency.png",
+        "e1b_rate_ramp.png",
+        "e2_crc32c_speedup.png",
+        "e3_e4_resilience_soak.png",
+    ):
+        assert (out / name).is_file() and (out / name).stat().st_size > 10_000

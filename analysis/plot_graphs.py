@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Generate all 4 Phase 5 Matplotlib figures from immutable raw JSONL + saved F6 CI log.
+"""Generate all 4 benchmark Matplotlib figures.
 
-Labels explicitly distinguish:
-  - durable_commit vs write_return_only (none) vs flush_return_only (naive weak ref)
-  - 2 s short burst ramp vs indefinite steady-state
-  - Pi 5 microSD ext4 vs Pi 5 RAM-only vs GitHub Actions CI dm-flakey ext4
-  - Omitted/timed-out fsync-batch1 under approved 5.00 GB budget protection
+Default mode (works from a completely clean checkout with no private raw logs):
+    python3 analysis/plot_graphs.py
+
+Advanced mode (regenerate from immutable raw JSONL + saved Phase 4 F6 CI log):
+    python3 analysis/plot_graphs.py --raw-dir results/phase5_raw --f6-log /path/to/f6_trials.log
+
+Visual integrity:
+  - Histogram-overflow-censored p99 bars are drawn up to the 2^32 ns (4,294.967 ms)
+    histogram ceiling with hatching and upward censoring arrows ('>=4,295 ms').
+    They are NEVER drawn as exact max_ns fallback percentiles.
+  - Clearly distinguishes durable_commit vs write_return_only (none) vs flush_return_only (naive).
 """
 import argparse
 import json
@@ -16,6 +22,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+
+from analyze_results import HIST_RANGE_LIMIT_MS, export_plot_data
 
 COLORS = {
     "none": "#6c757d",
@@ -30,51 +38,46 @@ COLORS = {
 }
 
 
-def load_jsonl(path):
-    p = Path(path)
-    if not p.is_file():
-        return []
-    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-def parse_f6_log(log_path):
-    p = Path(log_path)
-    if not p.is_file():
-        return []
-    out = []
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-        idx = line.find('{"case": "F6"')
-        if idx >= 0:
-            out.append(json.loads(line[idx:]))
-    return out
-
-
-def plot_e1(e1, out_dir):
+def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS):
     modes = []
-    for r in e1:
-        if "writer" in r and r["mode_id"] not in modes:
+    for r in e1_entries:
+        if r["mode_id"] not in modes:
             modes.append(r["mode_id"])
     x = np.arange(len(modes))
     tp_med, tp_lo, tp_hi = [], [], []
-    lat_med, lat_lo, lat_hi = [], [], []
+    lat_heights, lat_lo, lat_hi, lat_censored, lat_max_notes = [], [], [], [], []
     for m in modes:
-        sub = [r for r in e1 if r["mode_id"] == m and "writer" in r]
-        tps = [r["writer"]["committed_evps"] for r in sub]
+        sub = [r for r in e1_entries if r["mode_id"] == m]
+        tps = [r["committed_evps"] for r in sub]
         tp_med.append(statistics.median(tps))
         tp_lo.append(statistics.median(tps) - min(tps))
         tp_hi.append(max(tps) - statistics.median(tps))
-        if m == "naive":
-            key = "fflush_p99_ns"
-        elif m == "none":
-            key = "write_ret_p99_ns"
-        else:
-            key = "commit_p99_ns"
-        lats = [r["writer"][key] / 1e6 for r in sub]
-        lat_med.append(statistics.median(lats))
-        lat_lo.append(statistics.median(lats) - min(lats))
-        lat_hi.append(max(lats) - statistics.median(lats))
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.5))
+        n_ovf = sum(1 for r in sub if r.get("p99_overflow"))
+        if n_ovf == len(sub):
+            lat_heights.append(limit_ms)
+            lat_lo.append(0.0)
+            lat_hi.append(0.0)
+            lat_censored.append(True)
+            max_vals = [r["max_ms"] for r in sub if r.get("max_ms") is not None]
+            lat_max_notes.append(f"≥4,295 ms\n(max {max(max_vals):,.0f})" if max_vals else "≥4,295 ms")
+        elif n_ovf > 0:
+            # Mixed censoring: plot lower-bound ceiling marker honestly
+            lat_heights.append(limit_ms)
+            lat_lo.append(0.0)
+            lat_hi.append(0.0)
+            lat_censored.append(True)
+            lat_max_notes.append(f"≥4,295 ms\n({n_ovf}/{len(sub)} ovf)")
+        else:
+            lats = [r["p99_ms"] for r in sub]
+            lat_med = statistics.median(lats)
+            lat_heights.append(lat_med)
+            lat_lo.append(lat_med - min(lats))
+            lat_hi.append(max(lats) - lat_med)
+            lat_censored.append(False)
+            lat_max_notes.append("")
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.8))
     bar_colors = [COLORS.get(m, "#333333") for m in modes]
     labels = []
     for m in modes:
@@ -92,34 +95,55 @@ def plot_e1(e1, out_dir):
     ax1.set_title("E1: Committed Throughput (Pi 5 microSD ext4)")
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
 
-    ax2.bar(x, lat_med, yerr=[lat_lo, lat_hi], color=bar_colors, capsize=4, edgecolor="black", linewidth=0.6)
+    for i, (h, c, note) in enumerate(zip(lat_heights, lat_censored, lat_max_notes)):
+        if c:
+            ax2.bar(
+                x[i], h, color=bar_colors[i], edgecolor="black", linewidth=0.8,
+                hatch="///", alpha=0.82,
+            )
+            ax2.annotate(
+                note,
+                xy=(x[i], h),
+                xytext=(x[i], h * 1.45),
+                ha="center", va="bottom", fontsize=7.5, fontweight="bold",
+                arrowprops=dict(arrowstyle="->", color="black", lw=1.0),
+            )
+        else:
+            ax2.bar(
+                x[i], h, yerr=[[lat_lo[i]], [lat_hi[i]]], color=bar_colors[i],
+                capsize=4, edgecolor="black", linewidth=0.6,
+            )
+
+    ax2.axhline(limit_ms, color="#b22222", linestyle="--", linewidth=1.1, label=f"Histogram cap ({limit_ms:,.1f} ms = 2³² ns)")
     ax2.set_yscale("log")
+    ax2.set_ylim(0.4, limit_ms * 4.5)
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=20, ha="right", fontsize=8.5)
     ax2.set_ylabel("Per-Run p99 Latency (ms, log scale)")
-    ax2.set_title("E1: p99 Latency (sync commit vs write/fflush return)")
+    ax2.set_title("E1: p99 Latency (hatched = overflow-censored ≥2³² ns)")
+    ax2.legend(fontsize=8.0, loc="upper left")
     ax2.grid(axis="y", which="both", linestyle="--", alpha=0.4)
 
     fig.suptitle(
         "E1 — Durability vs. Throughput & Latency (median & [min, max], 3 reps)\n"
         "fsync-batch1 omitted: r0 timed out at 60 s (~1.2 MB logical / ~306.5 MB blk, ~255x est.); r1/r2 skipped (budget protection)",
-        fontsize=10.5,
+        fontsize=10.3,
     )
     fig.tight_layout()
     fig.savefig(out_dir / "e1_throughput_latency.png", dpi=150)
     plt.close(fig)
 
 
-def plot_e1b(e1b, out_dir):
+def plot_e1b(e1b_entries, out_dir):
     modes = []
-    for r in e1b:
+    for r in e1b_entries:
         if r["mode_id"] not in modes:
             modes.append(r["mode_id"])
     fig, ax = plt.subplots(figsize=(10.5, 5.4))
     for m in modes:
-        sub = sorted([r for r in e1b if r["mode_id"] == m], key=lambda r: r["rate_req_evps"])
+        sub = sorted([r for r in e1b_entries if r["mode_id"] == m], key=lambda r: r["rate_req_evps"])
         xs = [r["rate_req_evps"] / 1000.0 for r in sub]
-        ys = [r["writer"]["committed_evps"] / 1000.0 for r in sub]
+        ys = [r["committed_evps"] / 1000.0 for r in sub]
         lbl = f"{m} (write-return only)" if m == "none" else m
         ax.plot(xs, ys, marker="o", linewidth=2, color=COLORS.get(m, "#333333"), label=lbl)
     ax.plot([0, 200], [0, 200], "k--", alpha=0.4, label="ideal (requested = committed)")
@@ -139,8 +163,7 @@ def plot_e1b(e1b, out_dir):
     plt.close(fig)
 
 
-def plot_e2(e2, out_dir):
-    d = e2[0]["result"]
+def plot_e2(d, out_dir):
     names = ["crc32c_sw\n(slice-by-8 LUT)", "crc32c_hw\n(ARMv8 __crc32cd)"]
     mbps = [d["sw_mbps"], d["hw_mbps"]]
     ns_rec = [d["sw_ns_per_rec"], d["hw_ns_per_rec"]]
@@ -167,11 +190,12 @@ def plot_e2(e2, out_dir):
     plt.close(fig)
 
 
-def plot_e3_e4(f6_trials, e4, out_dir):
+def plot_e3_e4(f6_summary, e4_samples, out_dir):
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.2))
 
     f6_modes = ["none", "naive", "batch100", "odirect"]
-    lost_sums = [sum(t["lost_pre_drop"] for t in f6_trials if t["mode"] == m) for m in f6_modes]
+    by_mode = {row["mode"]: row["lost_pre_drop_sum"] for row in f6_summary}
+    lost_sums = [by_mode.get(m, 0) for m in f6_modes]
     f6_labels = ["none\n(CI ctrl)", "naive\n(CI weak ref)", "batch100\n(CI sync)", "odirect\n(CI sync)"]
     bars = ax1.bar(f6_labels, lost_sums, color=[COLORS.get(m, "#333") for m in f6_modes], edgecolor="black", linewidth=0.6)
     ax1.set_ylabel("Total Pre-Drop Acknowledged Records Lost (10 trials)")
@@ -180,11 +204,10 @@ def plot_e3_e4(f6_trials, e4, out_dir):
     for bar, v in zip(bars, lost_sums):
         ax1.text(bar.get_x() + bar.get_width() / 2, v, f"{v:,}", ha="center", va="bottom", fontsize=9)
 
-    if e4:
-        samples = e4[0]["samples"]
-        ts = [s["t_s"] / 60.0 for s in samples]
-        temps = [s["temp_c"] for s in samples]
-        blks = [s["block_bytes_so_far"] / 1e6 for s in samples]
+    if e4_samples:
+        ts = [s["t_s"] / 60.0 for s in e4_samples]
+        temps = [s["temp_c"] for s in e4_samples]
+        blks = [s["block_bytes_so_far"] / 1e6 for s in e4_samples]
         ax2.plot(ts, temps, color="#d62728", linewidth=1.8, label="SoC temp (°C)")
         ax2.set_xlabel("Elapsed Time (minutes)")
         ax2.set_ylabel("SoC Temperature (°C)", color="#d62728")
@@ -209,25 +232,35 @@ def plot_e3_e4(f6_trials, e4, out_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raw-dir", type=Path, required=True)
-    parser.add_argument("--f6-log", type=Path, required=True)
+    parser.add_argument(
+        "--plot-data", type=Path, default=Path("results/plot_data.json"),
+        help="sanitized public plot dataset (default: results/plot_data.json)",
+    )
+    parser.add_argument("--raw-dir", type=Path, help="optional private raw JSONL dir (overrides --plot-data)")
+    parser.add_argument("--f6-log", type=Path, help="optional saved Phase 4 f6_trials.log (used with --raw-dir)")
     parser.add_argument("--out-dir", type=Path, default=Path("analysis/figures"))
     args = parser.parse_args()
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    e1 = load_jsonl(args.raw_dir / "e1.jsonl")
-    e1b = load_jsonl(args.raw_dir / "e1b.jsonl")
-    e2 = load_jsonl(args.raw_dir / "e2.jsonl")
-    e4 = load_jsonl(args.raw_dir / "e4.jsonl")
-    f6 = parse_f6_log(args.f6_log)
+    if args.raw_dir:
+        pdata = export_plot_data(args.raw_dir, args.f6_log)
+    else:
+        if not args.plot_data.is_file():
+            raise SystemExit(
+                f"Plot dataset not found: {args.plot_data}. "
+                "Provide --plot-data or --raw-dir/--f6-log."
+            )
+        pdata = json.loads(args.plot_data.read_text(encoding="utf-8"))
 
-    if e1:
-        plot_e1(e1, args.out_dir)
-    if e1b:
-        plot_e1b(e1b, args.out_dir)
-    if e2:
-        plot_e2(e2, args.out_dir)
-    plot_e3_e4(f6, e4, args.out_dir)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    limit_ms = pdata.get("hist_range_limit_ms", HIST_RANGE_LIMIT_MS)
+    if pdata.get("e1"):
+        plot_e1(pdata["e1"], args.out_dir, limit_ms=limit_ms)
+    if pdata.get("e1b"):
+        plot_e1b(pdata["e1b"], args.out_dir)
+    if pdata.get("e2"):
+        plot_e2(pdata["e2"], args.out_dir)
+    if pdata.get("f6") or pdata.get("e4_samples"):
+        plot_e3_e4(pdata.get("f6", []), pdata.get("e4_samples", []), args.out_dir)
     print(f"Generated plots in {args.out_dir}")
 
 
