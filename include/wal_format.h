@@ -36,7 +36,7 @@ typedef struct {
     uint32_t version;           /* 8..11  BB_FORMAT_VER (fixes record_size = 64) */
     uint32_t segment_id;        /* 12..15 monotonic 1, 2, 3, ... (sole segment ordering key) */
     uint64_t ring_epoch;        /* 16..23 producer session epoch (inequality check only) */
-    uint64_t prev_last_seq;     /* 24..31 last non-PAD seq of prior seg in SAME ring_epoch, else 0 */
+    uint64_t prev_last_seq;     /* 24..31 last non-PAD seq of prior seg in the same ring_epoch, else 0 */
     uint64_t created_real_ns;   /* 32..39 CLOCK_REALTIME ns (informational only; may step) */
     uint8_t  boot_id[16];       /* 40..55 binary UUID from /proc/sys/kernel/random/boot_id */
     uint32_t reserved;          /* 56..59 zero-padded (no clean-close flag; block 0 write-once) */

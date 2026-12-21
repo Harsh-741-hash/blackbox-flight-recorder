@@ -89,8 +89,8 @@ static void print_usage(const char *prog) {
             prog);
 }
 
-/* Remove a trailing 0-byte segment (e.g., empty or repaired-to-zero) before creating seg_id+1
- * so it can NEVER become a corrupt non-final segment. Any .wal.discarded evidence is preserved. */
+/* A 0-byte segment is only valid at the end of the log, so remove it before creating the next
+ * one. Its .wal.discarded backup stays. */
 static int remove_empty_last_segment_if_zero(const char *dir, uint32_t seg_id) {
     char path[512];
     if (bb_format_seg_path(path, sizeof(path), dir, seg_id) != 0) {
@@ -220,8 +220,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Exclusively create oracle ONCE before touching WAL directory, repairing, or sealing,
-     * and retain ownership of its descriptor through bb_wal_writer_init() (zero TOCTOU). */
+    /* Open the oracle once with O_EXCL and keep the descriptor; never reopen by path. */
     int oracle_fd = -1;
     struct stat oracle_st;
     bool oracle_has_stat = false;
@@ -251,15 +250,8 @@ int main(int argc, char **argv) {
                 cpu_core, strerror(errno));
     }
 
-    /* Startup contract:
-     * 1. Scan in crash-tolerant mode without changing anything. Refuse if valid records
-     *    follow a damaged nonzero slot, unless --accept-discard is set. Then repair.
-     * 2. Refuse corruption. Remove only the original final 0-byte segment (empty or repaired-to-zero) + fsync(dir_fd) so it
-     *    can NEVER become a corrupt non-final segment when seg_id+1 is created.
-     *    Any bb_seg_<id>.wal.discarded evidence is preserved on disk.
-     * 3. Verify the surviving directory passes STRICT (exit 0 or 2, never 3).
-     * 4. ALWAYS fdatasync the surviving previous segment + fsync(dir_fd) before creating
-     *    segment_id+1 (seal-before-rotate across writer restarts), refusing rotation on failure. */
+    /* Check and repair the old log before writing to it, and sync its last segment
+     * before creating the next one. docs/architecture.md lists the startup steps. */
     bb_seg_entry_t *existing = NULL;
     size_t n_existing = 0u;
     uint32_t start_seg_id = 1u;
@@ -324,7 +316,7 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        /* Verify surviving directory passes STRICT (exit 0 or 2, never 3). */
+        /* The repaired log must pass a strict scan before anything is added to it. */
         bb_recover_summary_t chk;
         if (bb_recover_dir(dir, BB_RECOVER_STRICT, false, &chk, NULL, 0u, NULL) != 0) {
             fprintf(stderr, "bb_writer: post-repair STRICT check I/O failed: %s\n", strerror(errno));
@@ -337,7 +329,7 @@ int main(int argc, char **argv) {
             return BB_EXIT_CORRUPT;
         }
 
-        /* Always seal surviving previous segment + fsync dir BEFORE creating seg_id+1. */
+        /* The last run may have died before syncing its segment, so sync it now. */
         if (chk.last_seg_id > 0u) {
             if (bb_seal_existing_last_segment(dir, chk.last_seg_id) != 0) {
                 fprintf(stderr, "bb_writer: refusing rotation; seal of surviving segment %u failed: %s\n",
@@ -353,7 +345,7 @@ int main(int argc, char **argv) {
         free(existing);
     }
 
-    /* Wait for an active or non-empty producer SHM ring to appear.
+    /* Wait for a ring that has data or a live producer.
      * By default, ignore stale completed rings (producer_done==1 && head==tail) so a leftover
      * ring from a prior run cannot cause a bogus committed=0 exit-0 run. */
     bb_shm_ring_t *ring = NULL;
@@ -413,7 +405,7 @@ int main(int argc, char **argv) {
         bb_ring_close(ring, NULL);
         return 1;
     }
-    /* Ownership of oracle_fd transferred to writer. */
+    /* The writer owns oracle_fd from here. */
     oracle_fd = -1;
 
     /* The first nonempty append opens the segment. A completed empty
@@ -455,7 +447,7 @@ int main(int argc, char **argv) {
                 if (ack > 0u) {
                     bb_ring_commit_tail(ring, ack);
                 }
-                /* Do NOT advance SHM tail past records that failed write/sync (or remain staged)! */
+                /* Keep failed or staged records in the ring so a restart can replay them. */
                 fprintf(stderr, "bb_writer: append_batch failed (ack=%zu, unacked kept in SHM): %s\n",
                         ack, strerror(errno));
                 rc = 1;
@@ -468,7 +460,7 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        /* Ring has no unstaged records; run periodic sync (flushes staged O_DIRECT block + PAD). */
+        /* The ring is idle. Sync on the timer, which also flushes a staged odirect block. */
         size_t sync_ack = 0u;
         if (bb_wal_writer_sync_if_needed(&writer, false, &sync_ack) != 0) {
             fprintf(stderr, "bb_writer: sync failed: %s\n", strerror(errno));
@@ -492,15 +484,15 @@ int main(int argc, char **argv) {
             break;
         }
 
-        /* Always re-check shm_name for a replacement producer (new epoch or instance)
-         * both periodically AND immediately before exiting on producer_done. */
+        /* Look for a replacement ring on a timer, and once more before exiting
+         * because the producer is done. */
         bool force_epoch_check = bb_ring_is_done(ring);
         if (force_epoch_check || (now - last_epoch_poll_ns) >= 100000000ULL) {
             last_epoch_poll_ns = now;
             bb_shm_ring_t *probe = bb_ring_open(shm_name);
             if (probe != NULL) {
                 if (bb_ring_replaced(probe, cur_epoch, cur_instance)) {
-                    /* 1. Drain old ring until head == tail or producer_done (bounded 250 ms). */
+                    /* 1. Drain the old ring, for at most 250 ms. */
                     uint64_t drain_deadline = mono_ns() + 250000000ULL;
                     while (mono_ns() < drain_deadline) {
                         size_t dskip = (writer.mode == BB_DUR_ODIRECT) ? writer.staged_count : 0u;
@@ -520,7 +512,7 @@ int main(int argc, char **argv) {
                             continue;
                         }
                         if (bb_ring_is_done(ring)) {
-                            /* Final check after observing done so late pushes are drained. */
+                            /* A push may have landed just before done was set. */
                             size_t fskip = (writer.mode == BB_DUR_ODIRECT) ? writer.staged_count : 0u;
                             if (bb_ring_peek_batch_offset(ring, fskip, batch, 1u) > 0u) {
                                 continue;
@@ -529,8 +521,8 @@ int main(int argc, char **argv) {
                         }
                         sleep_ms(1u);
                     }
-                    /* 2. Seal old segment (flushes staged O_DIRECT + fdatasync even in none mode)
-                     *    and commit seal_ack strictly to the OLD ring's tail. */
+                    /* 2. Seal the old segment. The records it flushes belong to the old ring,
+                     *    so free their slots there before switching. */
                     size_t seal_ack = 0u;
                     if (bb_wal_writer_seal_current(&writer, &seal_ack) != 0) {
                         fprintf(stderr, "bb_writer: epoch seal failed: %s\n", strerror(errno));
@@ -571,7 +563,7 @@ int main(int argc, char **argv) {
         }
 
         if (bb_ring_is_done(ring)) {
-            /* Double-check ring has no unstaged records before exiting. */
+            /* Look once more: records may have arrived since the last peek. */
             size_t eskip = (writer.mode == BB_DUR_ODIRECT) ? writer.staged_count : 0u;
             if (bb_ring_peek_batch_offset(ring, eskip, batch, 1u) > 0u) {
                 continue;
@@ -603,8 +595,7 @@ done:
     }
 
     if (rc == 0) {
-        /* Assert exact latency accounting invariant: every committed telemetry record
-         * (excluding PAD) appears exactly once in both write_ret_hist and commit_hist. */
+        /* Every committed record must have one sample in each latency histogram. */
         if (writer.written_records != writer.synced_records ||
             writer.synced_records != writer.committed_records ||
             writer.write_ret_hist.count != writer.committed_records ||

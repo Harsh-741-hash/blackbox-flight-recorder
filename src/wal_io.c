@@ -458,9 +458,8 @@ static int enforce_retention(bb_wal_writer_t *w) {
     return 0;
 }
 
-/* Flush and sync the staged 4096 B O_DIRECT block ONCE (padding with PAD if partial).
- * Guarantees that staged real records are accounted in write_ret_hist, commit_hist,
- * committed_records, and *out_ack_count ONLY after BOTH write() and fdatasync() succeed. */
+/* Write the staged 4096 B block once, padded if needed, and sync it. The counters and
+ * *out_ack_count change only after both calls succeed, so a failed block stays in the ring. */
 static int flush_and_sync_odirect_block(bb_wal_writer_t *w,
                                         bool pad_if_partial,
                                         bool *out_wrote_and_synced,
@@ -565,7 +564,7 @@ int bb_open_oracle_exclusive(const char *oracle_path, int *out_fd) {
         errno = EEXIST;
         return -1;
     }
-    /* Reject any existing entry, symlink, or hard link atomically at open time. */
+    /* Refuse a path that already exists. O_EXCL below catches one created in between. */
     struct stat lst;
     if (lstat(oracle_path, &lst) == 0) {
         errno = EEXIST;
@@ -589,8 +588,8 @@ int bb_open_oracle_exclusive(const char *oracle_path, int *out_fd) {
 int bb_cleanup_oracle_exclusive(int *fd_io, const char *oracle_path, const struct stat *created_st) {
     (void)oracle_path;
     (void)created_st;
-    /* Close descriptor only. POSIX has no unlink-by-fd primitive; avoiding lstat()+unlink()
-     * eliminates the pathname replacement window so cleanup can never delete an unrelated file. */
+    /* Leave the empty file. Another file may have this path by now, and POSIX cannot
+     * unlink by descriptor. */
     if (fd_io != NULL && *fd_io >= 0) {
         int rc = bb_io->close(*fd_io);
         *fd_io = -1;
@@ -641,7 +640,7 @@ int bb_wal_writer_init(bb_wal_writer_t *w, const bb_wal_writer_cfg_t *cfg) {
         return -1;
     }
 
-    /* Align O_DIRECT user buffer to max(4096, OS page size) — Pi 5 uses 16 KiB pages. */
+    /* Align to the page size if it is larger than 4096. The Pi 5 uses 16 KiB pages. */
     long pgsz = sysconf(_SC_PAGESIZE);
     size_t align = (pgsz > (long)BB_SECTOR_ALIGN) ? (size_t)pgsz : (size_t)BB_SECTOR_ALIGN;
     void *buf = NULL;
@@ -657,7 +656,7 @@ int bb_wal_writer_init(bb_wal_writer_t *w, const bb_wal_writer_cfg_t *cfg) {
     w->blk_align = align;
 
     if (cfg->has_oracle_fd && cfg->oracle_fd >= 0) {
-        /* Transfer caller's already-opened exclusive descriptor (zero TOCTOU). */
+        /* Take over the caller's O_EXCL descriptor; never reopen by path. */
         w->oracle_fd = cfg->oracle_fd;
     } else if (cfg->oracle_path != NULL && cfg->oracle_path[0] != '\0') {
         if (bb_open_oracle_exclusive(cfg->oracle_path, &w->oracle_fd) != 0) {
@@ -740,7 +739,7 @@ int bb_wal_writer_open_next_seg(bb_wal_writer_t *w, uint64_t ring_epoch, uint64_
         return -1;
     }
 
-    /* Persist the new segment's directory entry immediately (seal-before-rotate contract). */
+    /* Sync the directory now, so the new file name survives a power cut. */
     if (bb_fsync_retry(w->dir_fd) != 0) {
         int saved = errno;
         bb_io->close(fd);
@@ -770,7 +769,7 @@ int bb_wal_writer_open_next_seg(bb_wal_writer_t *w, uint64_t ring_epoch, uint64_
     w->retention_pending = w->max_segments != 0u;
 
     if (w->mode == BB_DUR_ODIRECT) {
-        /* Stage header in block 0; written ONCE with records (or PAD on seal). Never rewritten. */
+        /* Hold the header until block 0 is full or sealed, so that block is written once. */
         memset(w->blk_buf, 0, BB_SECTOR_ALIGN);
         memcpy(w->blk_buf, &hdr, sizeof(hdr));
         w->blk_used = sizeof(hdr);
@@ -802,7 +801,6 @@ int bb_wal_writer_seal_current(bb_wal_writer_t *w, size_t *out_ack_count) {
         return 0;
     }
 
-    /* Flush any staged odirect block (with PAD records) so block 0 / tail block is written ONCE. */
     if (w->mode == BB_DUR_ODIRECT && w->blk_used > 0u) {
         size_t flushed = 0u;
         if (flush_and_sync_odirect_block(w, true, NULL, &flushed) != 0) {
@@ -813,8 +811,8 @@ int bb_wal_writer_seal_current(bb_wal_writer_t *w, size_t *out_ack_count) {
         }
     }
 
-    /* ALWAYS run bb_io->fdatasync(seg_N_fd) before closing/rotating — even in none mode!
-     * Record separately in seal_hist so steady-state commit latency stays unpolluted. */
+    /* Sync before close in every mode, so a sealed segment is never left unsynced.
+     * seal_hist keeps this spike out of the commit latency. */
     uint64_t t0 = mono_ns_now();
     if (bb_fdatasync_retry(w->seg_fd) != 0) {
         return -1;
@@ -822,7 +820,6 @@ int bb_wal_writer_seal_current(bb_wal_writer_t *w, size_t *out_ack_count) {
     uint64_t t1 = mono_ns_now();
     bb_hist_record(&w->seal_hist, (t1 >= t0) ? (t1 - t0) : 0ULL);
 
-    /* Ensure every pending unsynced telemetry record gets its commit latency sample. */
     if (account_file_sync(w, t1) != 0) return -1;
 
     if (w->pending_sync_seq > 0ULL) {

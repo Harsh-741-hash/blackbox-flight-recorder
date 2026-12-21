@@ -9,7 +9,7 @@ typedef enum {
     BB_DUR_FDATASYNC_BATCH = 1,
     BB_DUR_FSYNC_EVERY     = 2,
     BB_DUR_ODIRECT         = 3,
-    BB_DUR_NAIVE           = 4  /* Deliberately weak reference baseline */
+    BB_DUR_NAIVE           = 4  /* weak baseline for comparison */
 } bb_durability_mode_t;
 
 /* CRC-32C implementation selection */

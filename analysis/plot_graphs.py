@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Generate all 4 benchmark Matplotlib figures.
+"""Draw the 4 benchmark figures.
 
-Default mode (works from a completely clean checkout with no private raw logs):
+From the tracked data:
     python3 analysis/plot_graphs.py
 
-Advanced mode (regenerate from immutable raw JSONL + saved F6 CI log):
+From raw logs and a saved F6 log:
     python3 analysis/plot_graphs.py --raw-dir my-logs --f6-log my-f6.log
 
-Visual integrity:
+Reading the figures:
   - Hatched bars mark lower bounds when overflow prevents an exact median.
   - Mixed runs with a known median omit the unknown upper range.
-  - Clearly distinguishes durable_commit vs write_return_only (none) vs flush_return_only (naive).
+  - Labels show where latency ends: durable_commit, write_return_only (none) or flush_return_only (naive).
 """
 import argparse
 import json

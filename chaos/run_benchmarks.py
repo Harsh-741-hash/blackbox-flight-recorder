@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Benchmark campaign runner (E1, E1b, E2, E3 [F1-F5], E4).
+"""Run the benchmarks E1, E1b, E2, E3 (F1-F5) and E4.
 
-Enforces cumulative write protection:
-  - Logical write cap:              2,000,000,000 bytes (2.00 GB decimal)
-  - Block-layer hard abort limit:   5,000,000,000 bytes (5.00 GB decimal) from /sys/block/mmcblk0/stat
-  - F6 remains assigned to Linux CI (Option B) and is never run on the Pi.
+Limits on card writes, summed over all runs:
+  - log bytes:    2,000,000,000 bytes (2.00 GB decimal)
+  - block bytes:  5,000,000,000 bytes (5.00 GB decimal), read from /sys/block/mmcblk0/stat
+F6 needs dm-flakey and runs only in Linux CI.
 
-All raw logs, state.json, and intermediate metadata go to --out-dir (default: /tmp/bb_benchmark_results,
-tmpfs) so logging overhead does not add microSD writes.
+Logs and state.json go to --out-dir (default: /tmp/bb_benchmark_results, tmpfs), so they
+do not add card writes.
 """
 import argparse
 import datetime as dt
@@ -119,7 +119,7 @@ def compute_block_delta_bytes(before_sectors, after_sectors):
 
 
 def verify_card_filesystem(data_dir, expected_device="mmcblk0", allow_tmpfs=False):
-    """Ensure card-backed experiments are NOT accidentally running on tmpfs/ramfs."""
+    """Refuse to run a card benchmark on tmpfs or ramfs."""
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     fstype = sp.check_output(["findmnt", "-no", "FSTYPE", "-T", str(data_dir)], text=True, timeout=5).strip()
@@ -304,9 +304,8 @@ class CampaignState:
         return sum(int(v.get("projected_logical_bytes", 0)) for v in self.data.get("pending_runs", {}).values())
 
     def validate_ready(self, projected_bytes=0, extra_block_bytes=0, label="", active_run_id=None):
-        """Single authoritative fail-closed safety gate shared by all card-backed entry points.
-        When active_run_id is provided for runtime block monitoring, ONLY that exact
-        process-local active reservation is allowed to remain pending."""
+        """Raise unless another card run is allowed. Every card benchmark calls this.
+        During a run, active_run_id names the one reservation that may still be pending."""
         self._validate_schema(self.data)
         if self.data.get("aborted"):
             raise BudgetAbort(f"campaign previously aborted: {self.data.get('abort_reason')}")
@@ -365,7 +364,7 @@ class CampaignState:
         self.save()
 
     def reconcile_pending(self, run_id, logical_bytes, block_bytes, record_file=None, as_completed=False):
-        """Explicitly resolve a single pending reservation without double-counting."""
+        """Settle one pending reservation. A second attempt fails, so it is counted once."""
         if run_id not in self.data["pending_runs"]:
             raise ValueError(f"run_id not in pending_runs: {run_id}")
         if as_completed:
@@ -415,9 +414,8 @@ class CampaignState:
 
     def record_failed_run(self, run_id, status, logical_bytes_est=0, block_bytes=None,
                           block_unknown=False, error=None):
-        """Persist consumption from a failed, timed-out, or interrupted run WITHOUT
-        classifying it as completed. Unknown block consumption is explicitly flagged
-        rather than silently treated as zero."""
+        """Save what a failed, timed-out or interrupted run wrote, without marking it completed.
+        If the block count is unknown, flag it. Counting it as zero would hide card wear."""
         pending = self.data["pending_runs"].pop(run_id, {})
         if self._active_run_id == run_id:
             self._active_run_id = None
@@ -677,8 +675,8 @@ def run_e2(args, state, meta):
 
 
 def reconstruct_e3_logical_bytes(case, trials):
-    """Best-effort lower-bound logical bytes written from preserved E3 trial summaries.
-    Distinguishes reconstructed bytes from projected budgets (excludes any pre-repair torn tail)."""
+    """Lower bound on log bytes, worked out from the saved E3 trials.
+    Any torn tail removed by repair is not included."""
     if case in ("F2", "F3", "F3b"):
         return 0
     if case == "F1":

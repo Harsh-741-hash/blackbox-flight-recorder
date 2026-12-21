@@ -97,7 +97,7 @@ void bb_recover_scan_ex(const uint8_t *buf,
     res->exit_code = BB_EXIT_CLEAN;
     res->repair_offset = len;
 
-    /* Sealed (non-final) segments ALWAYS use STRICT rules. */
+    /* Only the last segment can have a torn tail; check older ones strictly. */
     bb_recover_mode_t eff_mode = is_last ? mode : BB_RECOVER_STRICT;
 
     /* Empty segment */
@@ -188,8 +188,8 @@ void bb_recover_scan_ex(const uint8_t *buf,
                 raise_exit(&res->exit_code, BB_EXIT_WARN);
                 return;
             }
-            /* STRICT: all-zero run reaching EOF of last segment is a torn/unsynced tail (exit 2).
-             * All-zero slot followed by any non-zero byte (or in non-final seg) is zero_hole (exit 3). */
+            /* STRICT: zeros up to EOF of the last segment are a torn or unsynced tail (exit 2).
+             * Zeros followed by data, or in an earlier segment, are a hole (exit 3). */
             if (is_last && is_all_zero(slot, len - off)) {
                 res->zero_tail_bytes = len - off;
                 res->repair_offset = off;
@@ -268,7 +268,7 @@ void bb_recover_scan(const uint8_t *buf,
     bb_recover_scan_ex(buf, len, mode, true, result);
 }
 
-/* ---------- Exact (epoch, seq) tracking for dup/gap/unique accounting ---------- */
+/* ---------- Set of (epoch, seq) pairs, to count duplicates and gaps ---------- */
 
 typedef struct {
     uint64_t epoch;
@@ -587,7 +587,7 @@ int bb_recover_dir(const char *dir,
             if (summary->last_epoch != sr.ring_epoch) summary->last_seq = 0;
             summary->last_epoch = sr.ring_epoch;
             if (entries[i].segment_id != sr.segment_id) {
-                /* Filename/header mismatch indicates corruption in segment identity */
+                /* The file name and header must agree on the segment ID. */
                 summary->crc_errors++;
                 raise_exit(&summary->exit_code, BB_EXIT_CORRUPT);
             }
@@ -606,7 +606,7 @@ int bb_recover_dir(const char *dir,
                 summary->epochs++;
             }
 
-            /* Scan valid telemetry records for sequence accounting & optional --dump-last */
+            /* Count sequences and keep the last records for --dump-last. */
             size_t scan_end = sr.needs_repair && mode == BB_RECOVER_CRASH_TOLERANT && is_last
                               ? sr.repair_offset
                               : (sizeof(bb_seg_header_t) +
@@ -668,7 +668,7 @@ int bb_recover_dir(const char *dir,
                 }
             }
         } else {
-            /* Track highest segment id from filename even if last segment was 0B/partial header */
+            /* Use the file name: an empty last segment has no header to read. */
             if (entries[i].segment_id > summary->last_seg_id) {
                 summary->last_seg_id = entries[i].segment_id;
             }
@@ -698,7 +698,7 @@ int bb_recover_dir(const char *dir,
         free(buf);
     }
 
-    /* Unwrap ring buffer for --dump-last N in chronological order */
+    /* Put the --dump-last records back in order. */
     if (last_recs != NULL && dump_cap > 0u && out_dump_count != NULL) {
         size_t n = (dump_total < dump_cap) ? dump_total : dump_cap;
         if (dump_total > dump_cap) {

@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """Aggregate benchmark JSONL records and an optional F6 CI log into results/eval_summary.csv
-and export a sanitized public results/plot_data.json for clean-checkout plotting.
+and results/plot_data.json, which the plots read.
 
-Evidence & statistics policy:
   - Raw JSONL files are never modified.
-  - Reports per-run MEDIAN and [min, max] range across repetitions (never averages percentiles).
-  - Evaluates histogram overflow per run using bb_hist_quantile()'s rank calculation
-    (target = max(1, int(q * count)); censored if target > count - overflow_count or val >= 2^32 ns).
-  - Never reports an overflow fallback max_ns as an exact percentile.
-  - Preserves valid in-range percentiles and explicitly flags mixed-censoring aggregates.
-  - Separates measured logical bytes, reconstructed/estimated logical bytes, and measured block-layer bytes.
-  - Explicitly labels latency_kind: durable_commit vs write_return_only vs flush_return_only.
-  - Explicitly labels experiment status: completed, timeout_60s_saturated, skipped_budget_protection, ci_f6_run_50705863922.
+  - Results are the median and [min, max] of the runs. Percentiles are not averaged.
+  - A percentile past the histogram limit is reported as a lower bound, using the same rank as
+    bb_hist_quantile() (target = max(1, int(q * count)); over if target > count - overflow_count or val >= 2^32 ns).
+  - If only some runs went over, the row says so and keeps the percentiles that are still known.
+  - Measured log bytes, estimated log bytes and measured block bytes have separate columns.
+  - latency_kind is durable_commit, write_return_only or flush_return_only.
+  - status is completed, timeout_60s_saturated, skipped_budget_protection, ci_f6_run_50705863922.
   - Byte columns ending in _total are sums across trials. lost_acked holds F6 losses; drops_total holds ring drops.
   - --v1-evidence rebuilds the archived v1.0 CSV byte for byte. --labeled-csv writes the same rows with current labels.
-  - Clearly distinguishes Pi microSD ext4, Pi RAM/tmpfs, and CI dm-flakey evidence.
+  - Each row says whether it ran on the Pi's card, in the Pi's RAM or on CI.
 """
 import argparse
 import csv
@@ -83,7 +81,7 @@ def parse_f6_ci_log(log_path):
 
 
 def reconstruct_e3_logical(case, trials):
-    """Best-effort lower-bound logical bytes from preserved E3 trial JSON."""
+    """Lower bound on log bytes, worked out from the saved E3 trials."""
     if case in ("F2", "F3", "F3b"):
         return 0
     if case == "F1":
@@ -120,12 +118,12 @@ def latency_kind_for(mode_id):
 
 
 def quantile_overflowed(value_ns, q, count=None, overflow_count=None):
-    """Determine whether a single run's quantile estimate is overflow-censored.
+    """Return True if one run's quantile is past the histogram limit.
 
     Follows include/latency_hist.h::bb_hist_quantile():
       - target = max(1, int(q * count))
-      - lands in overflow iff target > (count - overflow_count)
-      - also censored if value_ns >= BB_HIST_RANGE_LIMIT (2^32 ns), which handles
+      - lands in overflow if target > (count - overflow_count)
+      - also over if value_ns >= BB_HIST_RANGE_LIMIT (2^32 ns), which handles
         legacy JSONL sub-histograms (e.g., write_ret) where overflow_count was omitted.
     """
     if value_ns is None:
@@ -146,14 +144,14 @@ def classify_quantile_series(entries):
     Each entry is {"value_ns": int|None, "q": float, "count": int|None,
                    "overflow_count": int|None, "max_ns": int|None}.
 
-    Status values (machine-readable):
+    Status values:
       - ""                      : not applicable / no data
       - "in_range"              : all runs in histogram range [0, 2^32) ns
       - "overflow_censored"     : all runs overflowed; value_ms left empty (lower bound is 4294.967 ms)
       - "mixed_XofN_overflow"   : some runs in range and some overflowed.
-                                  If the true order-statistic median is strictly determined by
-                                  in-range values (e.g. 2/3 in-range, 1/3 >= 2^32 ns), return that
-                                  exact median; otherwise leave value_ms empty.
+                                  If the in-range values settle the median
+                                  (e.g. 2/3 in-range, 1/3 >= 2^32 ns), return it.
+                                  Otherwise leave value_ms empty.
     """
     present = [e for e in entries if e.get("value_ns") is not None]
     if not present:
@@ -579,7 +577,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
 
 
 def export_plot_data(raw_dir, f6_log=None, *, v1=False):
-    """Export a compact, sanitized, tracked JSON dataset for clean-checkout plotting."""
+    """Write the small dataset that the plots read, without private details."""
     raw_dir = Path(raw_dir)
     e1_raw = load_jsonl(raw_dir / "e1.jsonl")
     e1b_raw = load_jsonl(raw_dir / "e1b.jsonl")

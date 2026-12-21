@@ -63,7 +63,7 @@ static void build_telemetry_record(bb_record_t *rec, uint64_t seq, uint64_t ts_n
     rec->seq = seq;
     rec->ts_mono_ns = ts_ns;
 
-    /* Deterministic synthetic drone/vehicle telemetry payload */
+    /* Made-up vehicle telemetry that depends only on the sequence number. */
     int32_t phase = (int32_t)(seq % 1000ULL) - 500;
     rec->accel_mg[0] = phase * 2;
     rec->accel_mg[1] = -phase;

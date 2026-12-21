@@ -30,7 +30,7 @@ static uint64_t new_instance_id(void) {
 }
 
 void bb_ring_init_local(bb_shm_ring_t *ring, uint64_t epoch) {
-    /* Zero everything while magic is still 0 (not yet published). */
+    /* magic stays 0 until the end, so nobody attaches yet. */
     memset(ring, 0, sizeof(*ring));
     ring->version = BB_RING_VERSION;
     ring->capacity = BB_RING_CAPACITY;
@@ -42,7 +42,7 @@ void bb_ring_init_local(bb_shm_ring_t *ring, uint64_t epoch) {
     atomic_init(&ring->head, 0ULL);
     atomic_init(&ring->tail, 0ULL);
     atomic_init(&ring->dropped, 0ULL);
-    /* Publish magic LAST with release ordering so consumers see initialized metadata. */
+    /* Store magic last, so a writer that sees it also sees the fields above. */
     atomic_store_explicit(&ring->magic, BB_RING_MAGIC, memory_order_release);
 }
 

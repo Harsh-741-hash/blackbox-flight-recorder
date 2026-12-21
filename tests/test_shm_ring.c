@@ -308,7 +308,7 @@ static void test_full_and_drop_and_epoch(void) {
         exit(1);
     }
 
-    /* Peek 5 WITHOUT committing tail must return the exact same 5 records */
+    /* Tail has not moved, so another peek of 5 must return the same 5 records */
     bb_record_t peeked[5];
     size_t n1 = bb_ring_peek_batch(ring, peeked, 5u);
     size_t n2 = bb_ring_peek_batch(ring, peeked, 5u);

@@ -1,10 +1,8 @@
-/* Deliberately weak reference baseline writer — NOT a competitor.
- * Same 64-byte record layout, plain fwrite() + fflush(), NO CRC checks,
- * NO fdatasync(), NO PAD records, NO seal-before-rotate, NO dir fsync.
+/* A weak baseline for the benchmarks. It writes the same 64-byte records with fwrite()
+ * and fflush(), and leaves out the CRC checks, the syncs, the PAD records and the seal.
  *
- * File safety only: uses exclusive creation (O_CREAT|O_EXCL|O_NOFOLLOW)
- * and picks highest_existing_seg_id + 1 so it never overwrites existing
- * WAL segments, discarded evidence, or oracle targets. */
+ * It still creates files with O_EXCL and starts after the highest existing segment ID,
+ * so it cannot overwrite an earlier recording. */
 
 #include "bb_parse.h"
 #include "latency_hist.h"
@@ -86,7 +84,7 @@ static void cleanup_oracle_fp(FILE **fp_io, const char *oracle_path,
     (void)oracle_path;
     (void)created_st;
     (void)has_stat;
-    /* Close stream only; never unlink by pathname to avoid deleting a replaced file. */
+    /* Leave the file in place: another file may have the same path by now. */
     if (fp_io != NULL && *fp_io != NULL) {
         (void)fclose(*fp_io);
         *fp_io = NULL;
@@ -140,7 +138,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Validate & exclusively open oracle BEFORE touching output directory or SHM. */
+    /* Open the oracle first, so a bad path fails before anything else changes. */
     FILE *oracle_fp = NULL;
     struct stat oracle_st;
     bool oracle_has_stat = false;
@@ -166,7 +164,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Never overwrite existing segments: pick highest_existing_id + 1. */
+    /* Start after the highest existing ID, so no segment is overwritten. */
     uint32_t seg_id = 1u;
     bb_seg_entry_t *existing = NULL;
     size_t n_existing = 0u;
@@ -236,7 +234,7 @@ int main(int argc, char **argv) {
         size_t n = bb_ring_peek_batch(ring, batch, batch_size);
         if (n > 0u) {
             if (bytes_in_seg + n * BB_RECORD_SIZE > seg_bytes && bytes_in_seg > 0u) {
-                /* Deliberately NO fdatasync and NO dir fsync before rotating */
+                /* No sync before rotating: that is the weakness being measured. */
                 if (fclose(fp) != 0) {
                     fprintf(stderr, "bb_naive_writer: fclose failed on rotation: %s\n", strerror(errno));
                     fp = NULL;
@@ -259,7 +257,7 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
-            /* Deliberately NO CRC check and NO header/PAD framing */
+            /* No CRC check, header or PAD here, on purpose. */
             size_t nw = fwrite(batch, BB_RECORD_SIZE, n, fp);
             if (nw != n || ferror(fp) || fflush(fp) != 0) {
                 fprintf(stderr, "bb_naive_writer: fwrite/fflush failed: %s\n", strerror(errno));

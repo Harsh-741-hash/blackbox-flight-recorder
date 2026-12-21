@@ -71,7 +71,7 @@ jobs:
           fi
           make fuzz-smoke
 
-  # Independent job so a blocked dm-flakey kernel/sandbox never masks build/sanitizer results.
+  # A separate job, so a runner without dm-flakey does not hide the build and sanitizer results.
   f6-probe:
     strategy:
       fail-fast: false
@@ -127,7 +127,7 @@ jobs:
           sudo "$DMS" load "$DM_NAME" --table "0 $SECTORS flakey $LOOP_DEV 0 0 60 1 drop_writes"
           sudo "$DMS" resume "$DM_NAME"
 
-          # Write must return 4096 / exit 0 while silently dropped
+          # The write must report 4096 bytes and exit 0 even though it is dropped
           sudo python3 - "$DM_DEV" <<'PY'
           import mmap, os, sys
           dev = sys.argv[1]
@@ -140,7 +140,7 @@ jobs:
           b.close()
           PY
 
-          # Reload linear and verify dropped bytes did NOT persist
+          # Switch back to linear and check that the dropped bytes are gone
           sudo "$DMS" suspend "$DM_NAME"
           sudo "$DMS" load "$DM_NAME" --table "0 $SECTORS linear $LOOP_DEV 0"
           sudo "$DMS" resume "$DM_NAME"

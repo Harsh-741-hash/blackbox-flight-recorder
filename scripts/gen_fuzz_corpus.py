@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate small, deterministic corpus seeds for fuzz/fuzz_recover.c.
+"""Generate small seed files for fuzz/fuzz_recover.c.
 
 Uses the compiled bb_producer and bb_writer binaries in a temporary RAM-backed
 directory (no microSD writes). Each seed is prefixed with the 1-byte control

@@ -135,7 +135,7 @@ static void test_epoch_handoff_and_prev_last_seq(const char *base) {
     for (int i = 0; i < 16; i++) make_rec(&batch[i], (uint64_t)(i + 1));
     assert_true(bb_wal_writer_append_batch(&w, batch, 16u, NULL, NULL) == 0, "append epoch 500");
 
-    /* Switch epoch — seals seg 1 (even in none mode!) and opens seg 2 with prev_last_seq=0 */
+    /* A new epoch seals seg 1 and opens seg 2 with prev_last_seq=0 */
     assert_true(bb_wal_writer_switch_epoch(&w, 600ULL, NULL) == 0, "switch epoch");
     assert_true(w.seg_id == 2u && w.prev_last_seq == 0ULL, "seg 2 prev_last_seq == 0");
     assert_true(w.seal_hist.count == 1u, "seal fdatasync ran even in none mode");
@@ -262,7 +262,7 @@ static void test_tails_zero_holes_crc_and_repair(const char *base) {
     assert_true(bb_recover_dir(dir, BB_RECOVER_STRICT, false, &s, NULL, 0u, NULL) == 0, "zh STRICT");
     assert_true(s.exit_code == BB_EXIT_CORRUPT && s.zero_holes == 1ULL, "STRICT zero_hole -> exit 3");
 
-    /* Crash-tolerant report-only does NOT modify file */
+    /* Without --repair the file must not change */
     assert_true(bb_recover_dir(dir, BB_RECOVER_CRASH_TOLERANT, false, &s, NULL, 0u, NULL) == 0, "zh CT report");
     assert_true(s.exit_code == BB_EXIT_WARN && s.valid_records == 2ULL &&
                 s.discarded_tail_bytes == 4 * 64 && s.discarded_records == 4ULL,
@@ -275,7 +275,7 @@ static void test_tails_zero_holes_crc_and_repair(const char *base) {
     assert_true(get_file_size(disc) == 4 * 64, ".wal.discarded has exact discarded bytes");
     assert_true(get_file_size(p1) == 64 + 2 * 64, "segment truncated to first bad offset");
 
-    /* Subsequent STRICT MUST pass (0 or 2, never 3) */
+    /* A strict scan must now pass (0 or 2, not 3) */
     assert_true(bb_recover_dir(dir, BB_RECOVER_STRICT, false, &s, NULL, 0u, NULL) == 0, "zh post STRICT");
     assert_true(s.exit_code == BB_EXIT_CLEAN && s.valid_records == 2ULL && s.crc_errors == 0ULL && s.zero_holes == 0ULL,
                 "post-repair STRICT exits 0");
@@ -406,7 +406,7 @@ static void test_odirect_and_pad(const char *base) {
     size_t ack = 999u;
     for (int i = 0; i < 10; i++) make_rec(&batch[i], (uint64_t)(i + 1));
     assert_true(bb_wal_writer_append_batch(&w, batch, 10u, &ack, NULL) == 0, "odirect append 10");
-    /* CRITICAL: staged-only records MUST NOT be acknowledged! */
+    /* Staged records are not on disk yet, so they must stay unacknowledged */
     assert_true(ack == 0u && w.staged_count == 10u && w.committed_records == 0ULL,
                 "odirect staged records NOT acked before flush+sync");
 
@@ -455,7 +455,7 @@ static void test_odirect_partial_block_kill_replay(const char *base) {
     }
     bb_ring_mark_done(ring);
 
-    /* Writer #1 stages 12 records into O_DIRECT block 0, does NOT advance tail, then "dies". */
+    /* Writer #1 stages 12 records in block 0, leaves tail alone, then "dies". */
     bb_wal_writer_cfg_t cfg = {
         .dir = dir,
         .max_seg_bytes = 65536u,
@@ -484,7 +484,7 @@ static void test_odirect_partial_block_kill_replay(const char *base) {
     assert_true(ack == 0u && w1.staged_count == 12u, "tail NOT advanced for staged-only block");
     bb_ring_commit_tail(ring, ack);
     assert_true(bb_ring_size_approx(ring) == 12ULL, "all 12 still in SHM ring after stage");
-    /* Simulate abrupt writer crash: destroy w1 without flushing/sealing! */
+    /* Destroy w1 without a flush or seal, as a crash would */
     bb_wal_writer_destroy(&w1);
 
     /* Remove the empty 0-byte seg 1 left behind (same as bb_writer startup contract) */
@@ -494,7 +494,7 @@ static void test_odirect_partial_block_kill_replay(const char *base) {
     unlink(p1);
     assert_true(bb_fsync_dir(dir) == 0, "fsync dir");
 
-    /* Writer #2 restarts on same ring and replays all 12 records durably! */
+    /* Writer #2 attaches to the same ring and replays all 12 records */
     cfg.start_seg_id = 2u;
     bb_wal_writer_t w2;
     assert_true(bb_wal_writer_init(&w2, &cfg) == 0, "w2 init");
