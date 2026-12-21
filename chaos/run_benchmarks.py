@@ -6,7 +6,7 @@ Enforces cumulative write protection:
   - Block-layer hard abort limit:   5,000,000,000 bytes (5.00 GB decimal) from /sys/block/mmcblk0/stat
   - F6 remains assigned to Linux CI (Option B) and is never run on the Pi.
 
-All raw logs, state.json, and intermediate metadata go to --out-dir (default: /tmp/bb_phase5_results,
+All raw logs, state.json, and intermediate metadata go to --out-dir (default: /tmp/bb_benchmark_results,
 tmpfs) so logging overhead does not add microSD writes.
 """
 import argparse
@@ -913,7 +913,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", choices=["E1", "E1b", "E2", "E3", "E4", "all"], default="all")
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "bb_bench_data")
-    parser.add_argument("--out-dir", type=Path, default=Path("/tmp/bb_phase5_results"))
+    parser.add_argument("--out-dir", type=Path, default=Path("/tmp/bb_benchmark_results"))
     parser.add_argument("--stat-path", type=Path, default=DEFAULT_BLOCK_STAT)
     parser.add_argument("--expected-device", default="mmcblk0")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)

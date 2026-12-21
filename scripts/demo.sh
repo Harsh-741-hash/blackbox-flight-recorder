@@ -323,7 +323,7 @@ print(f" Duplicates         {r['dup_seqs']:>10,}")
 print(f" CRC errors         {r['crc_errors']:>10,}")
 print(f" STRICT exit code   {r['exit_code']:>10,}")
 print()
-print("\033[1;32mZERO PERMANENT LOSS\033[0m")
+print("\033[1;32m0 lost, 0 duplicates\033[0m")
 print("\033[2m(RAM process-crash demo; not power loss)\033[0m")
 PY
 # Publish RECOVERY VERIFIED strictly AFTER all checks succeeded!
