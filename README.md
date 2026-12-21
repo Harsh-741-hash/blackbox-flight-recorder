@@ -20,8 +20,6 @@ This recorder follows the same general idea as automotive or aviation event data
 - **10-minute stress soak (`E4`, Pi 5, `stress-ng` cores 2–3):** `6,000,000` committed records, `0` drops, `0` histogram overflows, `1.363×` block-layer amp, `4,164,999` retained contiguous records (16-segment retention).
 - **Fuzzing (`x86_64` CI, `clang` libFuzzer + ASan/UBSan):** `5,801,564` executions in `61 s` at commit `a83d8b3` (CI run `50771562235`), zero reported sanitizer defects.
 
-*(Badge note: while the repository remains private, GitHub Actions badges require authentication to render externally. Confirm public badge rendering after publication.)*
-
 ---
 
 ## Architecture & Guarantees

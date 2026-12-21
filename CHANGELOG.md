@@ -2,9 +2,9 @@
 
 All notable changes to **blackbox-flight-recorder** are documented here.
 
-## [v1.0] — Unreleased Candidate
+## [v1.0] — 2026-12-21
 
-This release candidate completes all seven planned phases. No Git tag or GitHub Release has been published yet.
+First stable release of the C11 telemetry recorder for Linux on x86-64 and ARM64.
 
 ### Highlights
 - **Pure C11 telemetry recorder** compiled cleanly under `-std=c11 -Wall -Wextra -Werror -O2` and `gcc -fanalyzer`.
@@ -16,7 +16,7 @@ This release candidate completes all seven planned phases. No Git tag or GitHub 
 - **Verification suite**: `F1–F5` chaos harness, `F6` 40/40 `ext4` `dm-flakey` `drop_writes` trials, `simfs` crash simulator (`898` images), ASan/UBSan + TSan on `x86_64` and `arm64` CI, and `clang` libFuzzer harness (`5,801,564` executions in `61 s` at `a83d8b3`, CI run `50771562235`).
 - **Portfolio documentation & demo**: `README.md`, `docs/architecture.md`, `docs/design-decisions.md`, script-generated `docs/format.md`, 12-Q `docs/interview.md`, `docs/demo.gif`, sanitized `results/plot_data.json`, and 4 Matplotlib figures.
 
-### Final Pre-Release Corrective Pass
+### Reproducibility and measurement details
 - Corrected durability docs to reflect that `fsync-every` calls `fdatasync()` per batch and matched the exact rotation sequence in `src/wal_io.c`.
 - Corrected histogram overflow reporting (`2^32 ns = 4,294.967 ms` limit): `fsync-batch64` (3/3 reps) and `odirect-10ms` (p99/p99.9 3/3 reps; p50 mixed 2/3 in-range, 1/3 overflow) are explicitly marked censored instead of reporting `max_ns` fallbacks as exact percentiles. Added 10 regression tests and hatched/annotated overflow bars in `e1_throughput_latency.png`.
 - Added tracked sanitized `results/plot_data.json` so `python3 analysis/plot_graphs.py` works from a clean checkout.
