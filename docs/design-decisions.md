@@ -28,7 +28,7 @@ The retention limit counts segments. Padding and a partly filled newest segment 
 
 Segment IDs establish order. A changed epoch starts a new sequence space, so a low sequence after a producer restart is valid. If the writer dies after a sync but before releasing the corresponding slots, replay can produce the same `(epoch, sequence)` twice.
 
-Use strict recovery first. After an interrupted append, `--crash-tolerant` can stop at the first invalid slot in the last segment. It cannot tell a torn write from later damage at that position. Earlier segments still have to pass strict checks. Inspect the report before using `--repair`, which saves the removed suffix in a `.wal.discarded` file.
+Use strict recovery first. After an interrupted append, `--crash-tolerant` can stop at the first invalid slot in the last segment. It cannot tell a torn write from later damage at that position. Earlier segments still have to pass strict checks. Inspect the report before using `--repair`, which saves the removed suffix in a `.wal.discarded` file. At startup the writer refuses this repair when valid records follow a damaged nonzero slot, unless you pass `--accept-discard`.
 
 ## Bound the measurement cost
 

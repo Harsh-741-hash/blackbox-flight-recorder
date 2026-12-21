@@ -316,6 +316,63 @@ static void test_tails_zero_holes_crc_and_repair(const char *base) {
     printf("PASS: torn tail, EOF zero run, zero_hole, CRC flip, .wal.discarded repair->STRICT, dup/gap\n");
 }
 
+static void test_discard_scan_fields(void) {
+    uint8_t clean[64 + 6 * 64];
+    uint8_t buf[sizeof(clean) + 19];
+    bb_seg_header_t hdr;
+    bb_record_t rec;
+    bb_scan_result_t r;
+
+    bb_make_seg_header(&hdr, 1u, 10ULL, 0ULL, NULL);
+    memcpy(clean, &hdr, 64);
+    for (int i = 0; i < 6; i++) {
+        make_rec(&rec, (uint64_t)(i + 1));
+        memcpy(clean + 64 + i * 64, &rec, 64);
+    }
+
+    const bb_recover_mode_t modes[2] = { BB_RECOVER_STRICT, BB_RECOVER_CRASH_TOLERANT };
+    for (int m = 0; m < 2; m++) {
+        bb_recover_scan_ex(clean, sizeof(clean), modes[m], true, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 0ULL, "clean segment: nothing to discard");
+
+        /* Slot 2 damaged, slots 3..5 still valid */
+        memcpy(buf, clean, sizeof(clean));
+        buf[64 + 2 * 64 + 30] ^= 0x01u;
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 3ULL, "flipped byte, 3 valid after");
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], false, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 0ULL, "sealed segment is never discarded");
+
+        memset(buf + 64 + 2 * 64, 0, 64);
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 3ULL, "zero hole, 3 valid after");
+
+        /* Slots 2 and 4 damaged: only 3 and 5 count */
+        memcpy(buf, clean, sizeof(clean));
+        buf[64 + 2 * 64 + 30] ^= 0x01u;
+        buf[64 + 4 * 64 + 30] ^= 0x01u;
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 2ULL, "second bad slot is not counted");
+
+        /* Last slot damaged, nothing after it */
+        memcpy(buf, clean, sizeof(clean));
+        buf[64 + 5 * 64 + 30] ^= 0x01u;
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 0ULL, "flipped byte, none valid after");
+
+        memset(buf + 64 + 5 * 64, 0, 64);
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 0ULL, "zero tail, none valid after");
+
+        /* Torn append: a partial slot at EOF */
+        memcpy(buf, clean, sizeof(clean));
+        memset(buf + sizeof(clean), 0xAB, 19);
+        bb_recover_scan_ex(buf, sizeof(buf), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 0ULL, "torn tail, none valid after");
+    }
+    printf("PASS: discard scan fields (zero hole vs flipped byte, with and without valid records after)\n");
+}
+
 static void test_odirect_and_pad(const char *base) {
     char dir[256];
     fresh_dir(dir, sizeof(dir), base, "odirect");
@@ -486,6 +543,7 @@ int main(int argc, char **argv) {
     test_epoch_handoff_and_prev_last_seq(ram_base);
     test_empty_partial_header_and_sealed_bad_header(ram_base);
     test_tails_zero_holes_crc_and_repair(ram_base);
+    test_discard_scan_fields();
     test_odirect_and_pad(odirect_base);
     test_odirect_partial_block_kill_replay(odirect_base);
     return 0;

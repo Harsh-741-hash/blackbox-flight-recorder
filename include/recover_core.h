@@ -27,6 +27,9 @@ typedef struct {
     uint64_t last_seq;
     size_t   repair_offset;          /* byte offset to truncate at (for --repair) */
     bool     needs_repair;
+    /* Final segment only, in both modes: what crash-tolerant repair would remove. */
+    uint64_t valid_after_discard;    /* CRC-valid slots (PAD included) after the first invalid slot */
+    bool     first_bad_nonzero;      /* first invalid slot holds data, so it is not a zero hole */
 } bb_scan_result_t;
 
 /* Pure single-segment scanner (safe on arbitrary bytes and lengths, zero allocations).
@@ -64,6 +67,10 @@ typedef struct {
     uint64_t last_seq;
     uint32_t last_seg_id;
     uint64_t last_epoch;
+    uint64_t valid_after_discard;
+    bool     first_bad_nonzero;      /* from the final segment */
+    uint64_t repair_offset;          /* from the final segment */
+    char     discarded_path[512];    /* backup written by this repair, or empty */
     double   recovery_time_ms;
 } bb_recover_summary_t;
 

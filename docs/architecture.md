@@ -115,8 +115,8 @@ Normal rotation (`bb_wal_writer_open_next_seg` + `bb_wal_writer_seal_current`):
 ## Startup Recovery Lifecycle (Differs from Normal Rotation)
 
 On startup, `bb_writer` cannot know whether the prior shutdown was clean, so it:
-1. Runs `bb_recover_dir(dir, BB_RECOVER_CRASH_TOLERANT, repair=true)`.
-2. Copies any discarded tail bytes from the final segment to `bb_seg_<id>.wal.discarded`, truncates to `repair_offset`, calls `fdatasync(seg_fd)`, and calls `fsync(dir_fd)`.
+1. Scans the directory in crash-tolerant mode without changing it. If valid records follow a damaged nonzero slot in the final segment, the writer exits 3. Pass `--accept-discard` to repair anyway.
+2. Copies any discarded tail bytes from the final segment to `bb_seg_<id>.wal.discarded`, truncates to `repair_offset`, calls `fdatasync(seg_fd)`, and calls `fsync(dir_fd)`. It prints the discarded counts and the backup path to stderr.
 3. Removes a trailing `0`-byte final segment (preserving any `.wal.discarded` evidence) so it can never become a corrupt non-final segment.
 4. Calls `bb_seal_existing_last_segment()` (`fdatasync(seg_fd)` + `close()` + `fsync(dir_fd)`) on the surviving previous segment before creating `segment_id + 1`.
 5. Verifies the repaired directory passes `STRICT` rules (`exit 0` or `2`, never `3`) before accepting new writes.

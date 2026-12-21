@@ -106,6 +106,8 @@ bash -euo pipefail -c '
 '
 ```
 
+If the newest segment has valid records after a damaged one, the writer exits 3 and changes nothing. Inspect the log with `bb_recover`, then pass `--accept-discard` to move everything from the damaged record onward into a `.wal.discarded` file and continue.
+
 ### Run the 3-Pane Terminal Demo
 
 ```bash

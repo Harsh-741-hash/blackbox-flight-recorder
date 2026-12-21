@@ -70,6 +70,18 @@ static bool valid_record_slot(const uint8_t *slot, bb_record_t *out_rec) {
     return true;
 }
 
+/* Fill the fields that describe the region crash-tolerant repair would remove.
+ * off is the first invalid slot. */
+static void note_discard(const uint8_t *buf, size_t len, size_t off, bb_scan_result_t *res) {
+    size_t slot_len = (len - off < BB_RECORD_SIZE) ? (len - off) : BB_RECORD_SIZE;
+    res->first_bad_nonzero = !is_all_zero(buf + off, slot_len);
+    for (size_t next = off + slot_len; len - next >= BB_RECORD_SIZE; next += BB_RECORD_SIZE) {
+        if (valid_record_slot(buf + next, NULL)) {
+            res->valid_after_discard++;
+        }
+    }
+}
+
 static void raise_exit(int *code, int new_code) {
     if (new_code > *code) {
         *code = new_code;
@@ -103,6 +115,7 @@ void bb_recover_scan_ex(const uint8_t *buf,
     /* Partial header (1..63 bytes) */
     if (len < sizeof(bb_seg_header_t)) {
         if (is_last) {
+            note_discard(buf, len, 0u, res);
             res->discarded_segments = 1u;
             if (eff_mode == BB_RECOVER_CRASH_TOLERANT) {
                 res->discarded_tail_bytes = len;
@@ -122,6 +135,10 @@ void bb_recover_scan_ex(const uint8_t *buf,
     /* Full 64-byte header check */
     bb_seg_header_t hdr;
     if (!valid_header(buf, len, &hdr)) {
+        /* A damaged nonzero header is corrupt in both modes, so nothing would be removed. */
+        if (is_last && is_all_zero(buf, sizeof(bb_seg_header_t))) {
+            note_discard(buf, len, 0u, res);
+        }
         if (is_last && eff_mode == BB_RECOVER_CRASH_TOLERANT && is_all_zero(buf, sizeof(bb_seg_header_t))) {
             res->discarded_segments = 1u;
             res->discarded_tail_bytes = len;
@@ -154,10 +171,15 @@ void bb_recover_scan_ex(const uint8_t *buf,
     size_t tail_rem = len - full_end;
 
     size_t off = body_off;
+    bool discard_noted = false;
     while (off < full_end) {
         const uint8_t *slot = buf + off;
 
         if (is_all_zero(slot, BB_RECORD_SIZE)) {
+            if (is_last && !discard_noted) {
+                note_discard(buf, len, off, res);
+                discard_noted = true;
+            }
             if (eff_mode == BB_RECOVER_CRASH_TOLERANT) {
                 res->discarded_tail_bytes = len - off;
                 res->discarded_records = (len - off) / BB_RECORD_SIZE;
@@ -183,6 +205,10 @@ void bb_recover_scan_ex(const uint8_t *buf,
 
         bb_record_t rec;
         if (!valid_record_slot(slot, &rec)) {
+            if (is_last && !discard_noted) {
+                note_discard(buf, len, off, res);
+                discard_noted = true;
+            }
             if (eff_mode == BB_RECOVER_CRASH_TOLERANT) {
                 res->discarded_tail_bytes = len - off;
                 res->discarded_records = (len - off) / BB_RECORD_SIZE;
@@ -211,6 +237,9 @@ void bb_recover_scan_ex(const uint8_t *buf,
 
     /* Handle 1..63 trailing bytes at EOF */
     if (tail_rem > 0u) {
+        if (is_last && !discard_noted) {
+            note_discard(buf, len, full_end, res);
+        }
         if (eff_mode == BB_RECOVER_CRASH_TOLERANT) {
             res->discarded_tail_bytes = tail_rem;
             res->repair_offset = full_end;
@@ -431,15 +460,16 @@ static int backup_and_truncate(const char *dir,
                                const uint8_t *buf,
                                size_t file_len,
                                size_t repair_offset,
-                               bool copy_discarded) {
+                               bool copy_discarded,
+                               char *disc_path,
+                               size_t disc_cap) {
     if (repair_offset > file_len) {
         errno = EINVAL;
         return -1;
     }
 
     if (copy_discarded && file_len > repair_offset) {
-        char disc_path[512];
-        if (bb_format_discarded_path(disc_path, sizeof(disc_path), dir, seg_id) != 0) {
+        if (bb_format_discarded_path(disc_path, disc_cap, dir, seg_id) != 0) {
             errno = ENAMETOOLONG;
             return -1;
         }
@@ -449,7 +479,7 @@ static int backup_and_truncate(const char *dir,
         int dfd;
         for (uint32_t suffix = 0; ; ++suffix) {
             if (suffix) {
-                size_t room = sizeof(disc_path) - base_len;
+                size_t room = disc_cap - base_len;
                 int n = snprintf(disc_path + base_len, room, ".%u", suffix);
                 if (n < 0 || (size_t)n >= room) {
                     errno = ENAMETOOLONG;
@@ -544,6 +574,11 @@ int bb_recover_dir(const char *dir,
         summary->discarded_segments += sr.discarded_segments;
         summary->crc_errors += sr.crc_errors;
         summary->zero_holes += sr.zero_holes;
+        summary->valid_after_discard += sr.valid_after_discard;
+        if (is_last) {
+            summary->first_bad_nonzero = sr.first_bad_nonzero;
+            summary->repair_offset = sr.repair_offset;
+        }
 
         if (sr.header_valid) {
             summary->last_seg_id = sr.segment_id;
@@ -649,7 +684,9 @@ int bb_recover_dir(const char *dir,
                                     buf,
                                     len,
                                     sr.repair_offset,
-                                    copy_disc) != 0) {
+                                    copy_disc,
+                                    summary->discarded_path,
+                                    sizeof(summary->discarded_path)) != 0) {
                 free(buf);
                 epoch_map_free(&epochs);
                 free(entries);

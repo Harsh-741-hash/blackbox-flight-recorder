@@ -85,7 +85,7 @@ static void print_usage(const char *prog) {
             "[--mode none|fdatasync-batch|fsync-every|odirect] "
             "[--sync-ms N] [--batch N] [--seg-bytes N] [--max-segments N] "
             "[--oracle PATH] [--cpu CORE] [--exit-on-idle MS] [--wait-ring MS] "
-            "[--accept-completed] [--crc auto|sw|hw]\n",
+            "[--accept-completed] [--accept-discard] [--crc auto|sw|hw]\n",
             prog);
 }
 
@@ -138,6 +138,7 @@ int main(int argc, char **argv) {
     uint32_t exit_on_idle_ms = 0u; /* 0 = stay alive while producer is healthy/idle */
     uint32_t wait_ring_ms = 5000u;
     bool accept_completed = false;
+    bool accept_discard = false;
     int cpu_core = -1;
     bb_crc_mode_t crc_mode = BB_CRC_AUTO;
 
@@ -190,6 +191,8 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--accept-completed") == 0) {
             accept_completed = true;
+        } else if (strcmp(argv[i], "--accept-discard") == 0) {
+            accept_discard = true;
         } else if (strcmp(argv[i], "--crc") == 0 && i + 1 < argc) {
             const char *m = argv[++i];
             if (strcmp(m, "auto") == 0) {
@@ -249,7 +252,8 @@ int main(int argc, char **argv) {
     }
 
     /* Startup contract:
-     * 1. ALWAYS run --crash-tolerant --repair on existing segments.
+     * 1. Scan in crash-tolerant mode without changing anything. Refuse if valid records
+     *    follow a damaged nonzero slot, unless --accept-discard is set. Then repair.
      * 2. Refuse corruption. Remove only the original final 0-byte segment (empty or repaired-to-zero) + fsync(dir_fd) so it
      *    can NEVER become a corrupt non-final segment when seg_id+1 is created.
      *    Any bb_seg_<id>.wal.discarded evidence is preserved on disk.
@@ -271,8 +275,8 @@ int main(int argc, char **argv) {
         uint32_t highest_seen_id = existing[n_existing - 1u].segment_id;
         free(existing);
         bb_recover_summary_t rep;
-        if (bb_recover_dir(dir, BB_RECOVER_CRASH_TOLERANT, true, &rep, NULL, 0u, NULL) != 0) {
-            fprintf(stderr, "bb_writer: startup repair failed: %s\n", strerror(errno));
+        if (bb_recover_dir(dir, BB_RECOVER_CRASH_TOLERANT, false, &rep, NULL, 0u, NULL) != 0) {
+            fprintf(stderr, "bb_writer: startup scan failed: %s\n", strerror(errno));
             bb_cleanup_oracle_exclusive(&oracle_fd, oracle_path, oracle_has_stat ? &oracle_st : NULL);
             return 1;
         }
@@ -281,6 +285,32 @@ int main(int argc, char **argv) {
             fprintf(stderr, "bb_writer: corruption detected; refusing startup repair\n");
             bb_cleanup_oracle_exclusive(&oracle_fd, oracle_path, oracle_has_stat ? &oracle_st : NULL);
             return BB_EXIT_CORRUPT;
+        }
+        /* A torn append has nothing valid after it. Good records after a damaged
+         * one mean the media changed, so let the operator decide. */
+        if (rep.first_bad_nonzero && rep.valid_after_discard > 0u && !accept_discard) {
+            fprintf(stderr, "bb_writer: refusing startup repair: bb_seg_%06u.wal is damaged at offset %llu "
+                    "and repair would discard %llu valid records after it "
+                    "(inspect with bb_recover; --accept-discard repairs anyway)\n",
+                    highest_seen_id,
+                    (unsigned long long)rep.repair_offset,
+                    (unsigned long long)rep.valid_after_discard);
+            bb_cleanup_oracle_exclusive(&oracle_fd, oracle_path, oracle_has_stat ? &oracle_st : NULL);
+            return BB_EXIT_CORRUPT;
+        }
+        if (rep.discarded_tail_bytes > 0u) {
+            if (bb_recover_dir(dir, BB_RECOVER_CRASH_TOLERANT, true, &rep, NULL, 0u, NULL) != 0) {
+                fprintf(stderr, "bb_writer: startup repair failed: %s\n", strerror(errno));
+                bb_cleanup_oracle_exclusive(&oracle_fd, oracle_path, oracle_has_stat ? &oracle_st : NULL);
+                return 1;
+            }
+            if (rep.discarded_path[0] != '\0') {
+                fprintf(stderr, "bb_writer: startup repair discarded_records=%llu discarded_tail_bytes=%llu "
+                        "saved to %s\n",
+                        (unsigned long long)rep.discarded_records,
+                        (unsigned long long)rep.discarded_tail_bytes,
+                        rep.discarded_path);
+            }
         }
         if (highest_seen_id == UINT32_MAX) {
             fprintf(stderr, "bb_writer: segment ID space exhausted\n");
