@@ -23,3 +23,5 @@ LICENSE text eol=lf
 *.gif binary
 *.png binary
 fuzz/corpus/* binary
+
+analysis/** linguist-vendored

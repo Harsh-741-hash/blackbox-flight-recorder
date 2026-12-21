@@ -256,3 +256,5 @@ The original inputs are in `blackbox-v1-evidence.zip` on the [v1.0.5 release pag
 ## License
 
 MIT License, see [LICENSE](LICENSE). Copyright (c) 2026 Harsh Sharma.
+
+See also: [qnx-telemetry-pipeline](https://github.com/Harsh-741-hash/qnx-telemetry-pipeline), [can-bus-intrusion-detector](https://github.com/Harsh-741-hash/can-bus-intrusion-detector)
