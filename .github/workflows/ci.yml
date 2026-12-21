@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build and test tools
         run: |
@@ -59,10 +59,7 @@ jobs:
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get install -y clang
           fi
-          mkdir -p build
-          clang -std=c11 -O1 -g -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -fsanitize=fuzzer,address,undefined -Iinclude \
-            fuzz/fuzz_recover.c src/recover_core.c src/wal_io.c src/crc32c.c -o build/fuzz_recover -lrt -pthread -lm
-          ./build/fuzz_recover fuzz/corpus -max_total_time=60
+          make fuzz-smoke
 
   # Independent job so a blocked dm-flakey kernel/sandbox never masks build/sanitizer results.
   # Status: UNVERIFIED until executed on GitHub Actions.
@@ -74,7 +71,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Early functional probe for F6 dm-flakey silent drop_writes (Option B)
         run: |
@@ -158,7 +155,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build unprivileged binaries
         run: make
       - name: Load the tested target on this fresh runner
