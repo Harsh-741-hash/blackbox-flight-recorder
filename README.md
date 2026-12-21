@@ -216,7 +216,7 @@ make fuzz-smoke
 - [docs/design-decisions.md](docs/design-decisions.md) — Engineering trade-offs, histogram limits, and rejected alternatives.
 - [docs/format.md](docs/format.md) — Script-generated WAL binary format walkthrough with real hexdumps.
 - [docs/interview.md](docs/interview.md) — 12 concise engineering Q&A grounded in actual measurements.
-- [CHANGELOG.md](CHANGELOG.md) — Unreleased `v1.0` candidate release notes.
+- [CHANGELOG.md](CHANGELOG.md) — Release notes for `v1.0`.
 - [results/eval_summary.csv](results/eval_summary.csv) · [results/plot_data.json](results/plot_data.json) — Machine-readable summaries and plot dataset.
 
 ---

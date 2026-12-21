@@ -27,7 +27,7 @@ First stable release of the C11 telemetry recorder for Linux on x86-64 and ARM64
 
 ### Supported Platforms & Deviations
 - **Supported:** Linux (`x86_64` and `aarch64`). Tested on Raspberry Pi 5 (microSD `ext4` + `tmpfs`) and GitHub Actions (`ubuntu-latest` and `ubuntu-24.04-arm`).
-- **Approved deviation:** `E1` `fsync-batch1` `r0` timed out at `60 s` (`~1.2 MB` logical est. / `306,475,008 B` block, `~255.4×` est.); remaining `E1` and `E1b` runs were skipped under the `5.00 GB` budget guard.
+- **Approved deviation:** `E1` `fsync-batch1` `r0` timed out at `60 s` (`~1.2 MB` logical est. / `306,475,008 B` block, `~255.4×` est.); remaining `fsync-batch1` runs in `E1` and `E1b` were skipped under the `5.00 GB` budget guard.
 - **Caveats:** No aviation/automotive certification or standards compliance is claimed. `dm-flakey` validates block-layer sync discipline, not physical microSD power-loss survival or controller caches. TBW percentages are illustrative only.
 
 ### License
