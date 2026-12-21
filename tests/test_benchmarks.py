@@ -1,0 +1,415 @@
+"""Unit tests for Phase 5 benchmark runner guards, accounting, and analyzer."""
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "chaos"))
+sys.path.insert(0, str(ROOT / "analysis"))
+
+import run_benchmarks as rb  # noqa: E402
+import analyze_results as ar  # noqa: E402
+
+
+def test_dry_run_budget_within_cap():
+    b = rb.projected_budget()
+    assert b["E2_bytes"] == 0
+    assert b["total_projected_bytes"] <= rb.LOGICAL_CAP_BYTES
+    assert b["logical_cap_bytes"] == 2_000_000_000
+    assert b["block_hard_abort_bytes"] == 5_000_000_000
+
+
+def test_read_sectors_written_valid(tmp_path):
+    p = tmp_path / "stat"
+    p.write_text("9086 10472 858907 12022 4921 6866 4418771 287530 0 59496 302039\n")
+    assert rb.read_sectors_written(p) == 4418771
+    assert rb.compute_block_delta_bytes(4418771, 4418773) == 1024
+
+
+def test_read_sectors_written_missing_or_malformed(tmp_path):
+    with pytest.raises(rb.GuardError, match="missing"):
+        rb.read_sectors_written(tmp_path / "nope")
+    bad = tmp_path / "bad"
+    bad.write_text("1 2 3\n")
+    with pytest.raises(rb.GuardError, match="malformed"):
+        rb.read_sectors_written(bad)
+    nonint = tmp_path / "nonint"
+    nonint.write_text("1 2 3 4 5 6 abc 8 9 10 11\n")
+    with pytest.raises(rb.GuardError, match="non-integer"):
+        rb.read_sectors_written(nonint)
+
+
+def test_counter_rollback_rejected():
+    with pytest.raises(rb.GuardError, match="rollback"):
+        rb.compute_block_delta_bytes(100, 99)
+
+
+def test_logical_cap_projection_abort(tmp_path):
+    st = rb.CampaignState(tmp_path / "state.json", logical_cap=1000, block_abort=5000)
+    st.check_projection(600, "ok-run")
+    st.record_run("r1", 600, 600, "f1")
+    with pytest.raises(rb.BudgetAbort, match="logical cap"):
+        st.check_projection(500, "too-big")
+    # Persisted abort state survives reload
+    st2 = rb.CampaignState(tmp_path / "state.json", logical_cap=1000, block_abort=5000)
+    assert st2.data["aborted"] is True
+    assert st2.is_done("r1") is True
+
+
+def test_block_hard_abort_guard(tmp_path):
+    st = rb.CampaignState(tmp_path / "state.json", logical_cap=10_000, block_abort=2048)
+    with pytest.raises(rb.BudgetAbort, match="hard abort"):
+        st.check_block_limit(2048, label="mocked")
+    assert st.data["aborted"] is True
+
+
+def test_tmpfs_refused_for_card_experiment(tmp_path):
+    # On Linux CI/Pi /dev/shm is tmpfs; skip cleanly if not tmpfs (e.g. non-Linux)
+    shm = Path("/dev/shm")
+    if not shm.is_dir():
+        pytest.skip("no /dev/shm")
+    with pytest.raises(rb.GuardError, match="tmpfs"):
+        rb.verify_card_filesystem(shm, allow_tmpfs=False)
+
+
+def test_analyze_f6_log_parser(tmp_path):
+    log = tmp_path / "f6.log"
+    sample = {
+        "case": "F6", "mode": "batch100", "oracle": 1000, "unique": 1000,
+        "lost_pre_drop": 0, "post_drop_ack": 1500, "duplicates": 0, "bad_records": 0,
+    }
+    log.write_text("prefix\t" + json.dumps(sample) + "\n")
+    parsed = ar.parse_f6_ci_log(log)
+    assert len(parsed) == 1
+    assert parsed[0]["oracle"] == 1000
+    assert parsed[0]["lost_pre_drop"] == 0
+
+
+def test_reconstruct_e3_logical_bytes():
+    f1 = [
+        {"mode": "odirect", "valid": 100, "pad": 10},
+        {"mode": "naive", "valid": 100, "pad": 0},
+    ]
+    # odirect: (100+10)*64 + 2*64 hdr; naive: 100*64 + 0 hdr
+    assert rb.reconstruct_e3_logical_bytes("F1", f1) == (110 * 64 + 128 + 100 * 64)
+    assert ar.reconstruct_e3_logical("F1", f1) == rb.reconstruct_e3_logical_bytes("F1", f1)
+    assert rb.reconstruct_e3_logical_bytes("F4", [{}, {}]) == 2 * 20 * 1_048_576
+    assert rb.reconstruct_e3_logical_bytes("F5", [{"valid": 65536}]) == 65536 * 64 + 64
+    assert rb.reconstruct_e3_logical_bytes("F2", [{"valid": 1000}]) == 0
+
+
+def test_analyze_timeout_latency_semantics_and_accounting(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "state.json").write_text(json.dumps({
+        "completed_runs": {
+            "E1b-fsync-batch1-5000": {"status": "skipped_budget_protection"},
+            "E1b-fsync-batch1-10000": {"status": "skipped_budget_protection"},
+            "E1b-fsync-batch1-20000": {"status": "skipped_budget_protection"},
+        }
+    }))
+    (raw / "e1.jsonl").write_text("\n".join([
+        json.dumps({
+            "mode_id": "none", "logical_bytes": 1000, "block_bytes": 1024, "write_amp": 1.024,
+            "producer": {"offered": 100, "enqueued": 100, "dropped": 0, "elapsed_s": 1.0},
+            "writer": {"committed": 100, "committed_evps": 100.0, "pad_records": 0,
+                       "commit_p50_ns": 1000, "commit_p99_ns": 2000, "commit_p999_ns": 3000,
+                       "commit_overflow": 0, "write_ret_p50_ns": 1000, "write_ret_p99_ns": 2000,
+                       "seal_max_ns": 5000},
+        }),
+        json.dumps({
+            "mode_id": "naive", "logical_bytes": 1000, "block_bytes": 1000, "write_amp": 1.0,
+            "producer": {"offered": 100, "enqueued": 100, "dropped": 0, "elapsed_s": 1.0},
+            "writer": {"committed": 100, "committed_evps": 100.0,
+                       "fflush_p50_ns": 500, "fflush_p99_ns": 900, "fflush_p999_ns": 1200,
+                       "fflush_overflow": 0},
+        }),
+        json.dumps({
+            "mode_id": "fsync-batch1", "status": "timeout_60s_saturated",
+            "logical_bytes": 1200000, "block_bytes": 306475008, "write_amp": 255.4,
+        }),
+    ]) + "\n")
+    rows = ar.build_rows(raw)
+    by_mode = {(r["experiment"], r["mode"]): r for r in rows}
+    assert by_mode[("E1", "none")]["latency_kind"] == "write_return_only"
+    assert by_mode[("E1", "none")]["commit_p50_ms_med"] == ""
+    assert by_mode[("E1", "none")]["commit_p99_ms_med"] == ""
+    assert by_mode[("E1", "none")]["commit_p999_ms_med"] == ""
+    assert by_mode[("E1", "none")]["write_ret_p50_ms_med"] != ""
+    assert by_mode[("E1", "naive")]["latency_kind"] == "flush_return_only"
+    assert by_mode[("E1", "naive")]["commit_p50_ms_med"] == ""
+    assert by_mode[("E1", "naive")]["commit_p99_ms_med"] == ""
+    assert by_mode[("E1", "naive")]["commit_p999_ms_med"] == ""
+    assert by_mode[("E1", "naive")]["fflush_p50_ms_med"] != ""
+    b1 = by_mode[("E1", "fsync-batch1")]
+    assert b1["status"] == "timeout_60s_saturated"
+    assert b1["logical_bytes_measured"] == 0
+    assert b1["logical_bytes_estimated"] == 1200000
+    assert by_mode[("E1b", "fsync-batch1@5000")]["status"] == "skipped_budget_protection"
+
+
+def test_failed_run_accounting_and_unknown_block_counter(tmp_path):
+    sp_path = tmp_path / "state.json"
+    st = rb.CampaignState(sp_path, logical_cap=5000, block_abort=10_000)
+    st.reserve_run("E1-bad", projected_logical_bytes=1200, sec_before=100)
+    st.record_failed_run("E1-bad", "timeout", logical_bytes_est=1200, block_bytes=2048,
+                         block_unknown=False, error="TimeoutExpired")
+    # Reload across resume: failed run must NOT be completed and budget must NOT be reclaimed
+    st2 = rb.CampaignState(sp_path, logical_cap=5000, block_abort=10_000)
+    assert not st2.is_done("E1-bad")
+    assert st2.data["pending_runs"] == {}
+    assert st2.data["logical_bytes_cumulative"] == 1200
+    assert st2.data["logical_bytes_estimated_cumulative"] == 1200
+    assert st2.data["logical_bytes_measured_cumulative"] == 0
+    assert st2.data["block_bytes_cumulative"] == 2048
+    assert len(st2.data["failed_runs"]) == 1
+
+    # Unknown block counter must NOT silently record 0
+    st2.reserve_run("E3-bad", projected_logical_bytes=500, sec_before=104)
+    st2.record_failed_run("E3-bad", "failed", logical_bytes_est=500, block_bytes=None,
+                          block_unknown=True, error="GuardError")
+    st3 = rb.CampaignState(sp_path, logical_cap=5000, block_abort=10_000)
+    assert "E3-bad" in st3.data["unknown_block_runs"]
+    assert st3.data["failed_runs"][-1]["block_bytes"] is None
+    assert st3.data["failed_runs"][-1]["block_unknown"] is True
+    assert st3.data["logical_bytes_cumulative"] == 1700
+
+
+def test_run_single_pair_timeout_persists_failed_accounting(tmp_path, monkeypatch):
+    import subprocess as sp
+    stat = tmp_path / "stat"
+    stat.write_text("0 0 0 0 0 0 100 0 0 0 0\n")
+    st = rb.CampaignState(tmp_path / "state.json", stat_path=stat, logical_cap=500_000, block_abort=100_000)
+
+    class FakeProc:
+        def __init__(self, *args, **kwargs):
+            self.returncode = None
+            self.killed = False
+        def communicate(self, timeout=None):
+            stat.write_text("0 0 0 0 0 0 104 0 0 0 0\n")
+            raise sp.TimeoutExpired(cmd="fake", timeout=timeout)
+        def poll(self):
+            return self.returncode
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(rb, "run_sync", lambda: None)
+    monkeypatch.setattr(rb, "read_throttled", lambda: "throttled=0x0")
+    monkeypatch.setattr(rb.sp, "Popen", FakeProc)
+    with pytest.raises(RuntimeError, match="timeout in E1-fake"):
+        rb.run_single_pair(
+            "E1-fake", tmp_path, tmp_path, "/bb_fake_ring", st, stat,
+            "writer", "fsync-every", 10, 1, 5000, 1,
+            smoke=False, projected_logical_bytes=320_000,
+        )
+    # Persisted before exception propagated
+    reloaded = rb.CampaignState(tmp_path / "state.json", stat_path=stat)
+    assert not reloaded.is_done("E1-fake")
+    assert reloaded.data["logical_bytes_estimated_cumulative"] == 320_000
+    assert reloaded.data["block_bytes_cumulative"] == 4 * 512
+    assert reloaded.data["failed_runs"][0]["status"] == "timeout"
+
+
+def test_pending_reservation_survives_restart_and_blocks_cap(tmp_path):
+    sp_path = tmp_path / "state.json"
+    st = rb.CampaignState(sp_path, logical_cap=100, block_abort=10_000)
+    st.reserve_run("E1-crash", projected_logical_bytes=80, sec_before=10)
+    # Unexpected termination before record_run() or record_failed_run()
+    reloaded = rb.CampaignState(sp_path, logical_cap=100, block_abort=10_000)
+    assert "E1-crash" in reloaded.data["pending_runs"]
+    assert reloaded.reserved_logical_bytes() == 80
+    with pytest.raises(rb.BudgetAbort, match="pending"):
+        reloaded.check_projection(30, "next")
+    assert reloaded.data["aborted"] is True
+    # Reservation is NOT silently discarded after abort
+    reloaded2 = rb.CampaignState(sp_path, logical_cap=100, block_abort=10_000)
+    assert "E1-crash" in reloaded2.data["pending_runs"]
+
+
+def test_pending_reservation_even_within_cap_fails_closed_after_restart(tmp_path):
+    sp_path = tmp_path / "state.json"
+    st = rb.CampaignState(sp_path, logical_cap=1000, block_abort=10_000)
+    st.reserve_run("E1-interrupted", projected_logical_bytes=80, sec_before=10)
+    reloaded = rb.CampaignState(sp_path, logical_cap=1000, block_abort=10_000)
+    with pytest.raises(rb.BudgetAbort, match="explicit reconciliation required"):
+        reloaded.check_projection(10, "next")
+    assert reloaded.data["aborted"] is True
+
+
+def test_unknown_block_consumption_blocks_current_and_restarted_campaigns(tmp_path):
+    sp_path = tmp_path / "state.json"
+    st = rb.CampaignState(sp_path, logical_cap=10_000, block_abort=10_000)
+    st.reserve_run("E3-unk", projected_logical_bytes=500, sec_before=50)
+    st.record_failed_run("E3-unk", "failed", logical_bytes_est=500, block_bytes=None,
+                         block_unknown=True, error="GuardError")
+    # Current campaign blocked immediately
+    with pytest.raises(rb.BudgetAbort, match="unknown block"):
+        st.check_projection(10, "after-unk")
+    # Reloaded campaign remains blocked
+    reloaded = rb.CampaignState(sp_path, logical_cap=10_000, block_abort=10_000)
+    assert reloaded.data["aborted"] is True
+    assert "E3-unk" in reloaded.data["unknown_block_runs"]
+    with pytest.raises(rb.BudgetAbort):
+        reloaded.check_projection(10, "after-restart")
+    with pytest.raises(rb.BudgetAbort):
+        reloaded.check_block_limit(0, label="after-restart")
+
+
+def test_reconcile_pending_no_double_counting_and_compat(tmp_path):
+    sp_path = tmp_path / "state.json"
+    st = rb.CampaignState(sp_path, logical_cap=1000, block_abort=10_000)
+    st.reserve_run("E1-r0", projected_logical_bytes=200, sec_before=10)
+    st.reconcile_pending("E1-r0", logical_bytes=150, block_bytes=512, as_completed=False)
+    assert st.data["pending_runs"] == {}
+    assert st.data["logical_bytes_cumulative"] == 150
+    assert st.data["block_bytes_cumulative"] == 512
+    # Second reconciliation attempt must fail (prevents double-counting)
+    with pytest.raises(ValueError, match="not in pending_runs"):
+        st.reconcile_pending("E1-r0", logical_bytes=150, block_bytes=512)
+    # Legacy state.json compatibility (no pending_runs / failed_runs / unknown_block_runs keys)
+    legacy = tmp_path / "legacy_state.json"
+    legacy.write_text(json.dumps({
+        "logical_bytes_cumulative": 100,
+        "block_bytes_cumulative": 512,
+        "completed_runs": {"old": {"logical_bytes": 100, "block_bytes": 512}},
+        "aborted": False,
+        "abort_reason": None,
+    }))
+    lst = rb.CampaignState(legacy, logical_cap=1000, block_abort=10_000)
+    assert lst.is_done("old")
+    lst.check_projection(100, "ok-legacy")
+
+
+def test_duplicate_reservation_and_corrupt_state_rejected(tmp_path):
+    sp_path = tmp_path / "state.json"
+    st = rb.CampaignState(sp_path, logical_cap=1000, block_abort=10_000)
+    st.reserve_run("E1-dup", projected_logical_bytes=100, sec_before=10)
+    with pytest.raises(rb.BudgetAbort, match="duplicate"):
+        st.reserve_run("E1-dup", projected_logical_bytes=100, sec_before=10)
+    st.record_run("E1-dup", 100, 512, "f")
+    with pytest.raises(rb.BudgetAbort, match="completed"):
+        st.reserve_run("E1-dup", projected_logical_bytes=100, sec_before=12)
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not valid json")
+    with pytest.raises(rb.GuardError, match="corrupt"):
+        rb.CampaignState(corrupt)
+    neg = tmp_path / "neg.json"
+    neg.write_text(json.dumps({"logical_bytes_cumulative": -1, "block_bytes_cumulative": 0,
+                               "completed_runs": {}, "aborted": False}))
+    with pytest.raises(rb.GuardError, match="invalid campaign counter"):
+        rb.CampaignState(neg)
+
+
+def test_rejected_workload_never_launches_subprocess(tmp_path, monkeypatch):
+    stat = tmp_path / "stat"
+    stat.write_text("0 0 0 0 0 0 100 0 0 0 0\n")
+    st = rb.CampaignState(tmp_path / "state.json", stat_path=stat, logical_cap=100, block_abort=10_000)
+    st.reserve_run("E1-open", projected_logical_bytes=80, sec_before=100)
+    launched = []
+    monkeypatch.setattr(rb, "run_sync", lambda: None)
+    monkeypatch.setattr(rb.sp, "Popen", lambda *a, **kw: launched.append(a))
+    with pytest.raises(rb.BudgetAbort):
+        rb.run_single_pair(
+            "E1-next", tmp_path, tmp_path, "/bb_no_launch", st, stat,
+            "writer", "fdatasync-batch", 100, 64, 50_000, 1,
+            smoke=False, projected_logical_bytes=30,
+        )
+    assert launched == [], "rejected workload must never launch card-backed subprocesses"
+
+
+def test_active_e4_periodic_checks_and_restart_isolation(tmp_path):
+    sp_path = tmp_path / "state.json"
+    st = rb.CampaignState(sp_path, logical_cap=1_000_000_000, block_abort=10_000)
+    st.reserve_run("E4-soak-600s", 384_000_000, sec_before=100)
+    # Multiple periodic checks below threshold succeed and never double-count
+    st.check_block_limit(512, label="E4-periodic", active_run_id="E4-soak-600s")
+    st.check_block_limit(2048, label="E4-periodic", active_run_id="E4-soak-600s")
+    assert st.data["block_bytes_cumulative"] == 0
+    # A second experiment cannot start while E4 is pending
+    with pytest.raises(rb.BudgetAbort, match="pending"):
+        st.check_projection(100, "other-exp")
+    # Restarting with unresolved E4 reservation MUST fail closed (process-local ownership lost)
+    reloaded = rb.CampaignState(sp_path, logical_cap=1_000_000_000, block_abort=10_000)
+    with pytest.raises(rb.BudgetAbort, match="pending"):
+        reloaded.check_block_limit(512, label="E4-periodic", active_run_id="E4-soak-600s")
+    # Reaching block threshold triggers abort on the active run
+    st2 = rb.CampaignState(tmp_path / "state2.json", logical_cap=1_000_000_000, block_abort=4096)
+    st2.reserve_run("E4-soak-600s", 384_000_000, sec_before=100)
+    with pytest.raises(rb.BudgetAbort, match="hard abort"):
+        st2.check_block_limit(4096, label="E4-periodic", active_run_id="E4-soak-600s")
+    assert st2.data["aborted"] is True
+    assert st2.data["block_bytes_cumulative"] == 4096
+    # Successful finalization accounts consumption exactly once
+    st3 = rb.CampaignState(tmp_path / "state3.json", logical_cap=1_000_000_000, block_abort=100_000)
+    st3.reserve_run("E4-soak-600s", 384_000_000, sec_before=100)
+    st3.check_block_limit(1024, label="E4-periodic", active_run_id="E4-soak-600s")
+    st3.record_run("E4-soak-600s", 1000, 2048, "e4.jsonl")
+    assert st3.data["pending_runs"] == {}
+    assert st3.data["block_bytes_cumulative"] == 2048
+    assert st3.data["logical_bytes_cumulative"] == 1000
+
+
+def test_run_e4_smoke_false_mocked_periodic_monitoring(tmp_path, monkeypatch):
+    import types
+    stat = tmp_path / "stat"
+    stat.write_text("0 0 0 0 0 0 100 0 0 0 0\n")
+    st = rb.CampaignState(tmp_path / "state.json", stat_path=stat,
+                          logical_cap=1_000_000_000, block_abort=1_000_000)
+    out_dir = tmp_path / "out"
+    data_dir = tmp_path / "data"
+    out_dir.mkdir()
+    data_dir.mkdir()
+
+    class FakeProc:
+        def __init__(self, cmd, *args, **kwargs):
+            self.cmd = cmd
+            self.polls = 0
+            self.returncode = None
+        def poll(self):
+            self.polls += 1
+            if "bb_producer" in self.cmd[0]:
+                # Simulate 2 periodic checks incrementing block stat before completion
+                if self.polls <= 2:
+                    stat.write_text(f"0 0 0 0 0 0 {100 + self.polls * 10} 0 0 0 0\n")
+                    return None
+                self.returncode = 0
+                return 0
+            return self.returncode
+        def communicate(self, timeout=None):
+            if "bb_producer" in self.cmd[0]:
+                return json.dumps({"offered": 100, "enqueued": 100, "dropped": 0, "elapsed_s": 1.0}) + "\n", ""
+            if "bb_writer" in self.cmd[0]:
+                self.returncode = 0
+                return json.dumps({"committed": 100, "written": 100, "synchronized": 100,
+                                   "bytes_written": 6464, "committed_evps": 100.0,
+                                   "commit_p50_ns": 1000, "commit_p99_ns": 2000,
+                                   "commit_p999_ns": 3000, "commit_overflow": 0}) + "\n", ""
+            self.returncode = 0
+            return "", ""
+        def terminate(self):
+            self.returncode = 0
+        def kill(self):
+            self.returncode = -9
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(rb, "run_sync", lambda: None)
+    monkeypatch.setattr(rb, "read_throttled", lambda: "throttled=0x0")
+    monkeypatch.setattr(rb, "read_temp_c", lambda *a, **kw: 48.0)
+    monkeypatch.setattr(rb, "read_text_opt", lambda *a, **kw: "ondemand")
+    monkeypatch.setattr(rb, "run_recover", lambda *a, **kw: ({"valid_records": 100}, 0))
+    monkeypatch.setattr(rb.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(rb.sp, "Popen", FakeProc)
+
+    args = types.SimpleNamespace(smoke=False, data_dir=data_dir, out_dir=out_dir, stat_path=stat)
+    rb.run_e4(args, st, {"meta": "synthetic"})
+    assert st.is_done("E4-soak-600s")
+    assert st.data["pending_runs"] == {}
+    assert st.data["block_bytes_cumulative"] == 20 * 512
+    assert st.data["logical_bytes_cumulative"] == 6464

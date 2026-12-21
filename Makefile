@@ -7,7 +7,7 @@ LDLIBS   ?= -lrt -pthread -lm
 
 BUILD_DIR := build
 CORE_OBJS := $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/shm_ring.o $(BUILD_DIR)/wal_io.o $(BUILD_DIR)/recover_core.o
-BINS      := $(BUILD_DIR)/bb_producer $(BUILD_DIR)/bb_writer $(BUILD_DIR)/bb_naive_writer $(BUILD_DIR)/bb_recover
+BINS      := $(BUILD_DIR)/bb_producer $(BUILD_DIR)/bb_writer $(BUILD_DIR)/bb_naive_writer $(BUILD_DIR)/bb_recover $(BUILD_DIR)/bench_crc32c
 
 .PHONY: all test sanitizers clean chaos-smoke chaos-check
 
@@ -40,6 +40,9 @@ $(BUILD_DIR)/bb_producer: src/bb_producer.c $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/s
 
 $(BUILD_DIR)/bb_recover: src/bb_recover.c $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/wal_io.o $(BUILD_DIR)/recover_core.o include/bb_parse.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) src/bb_recover.c $(BUILD_DIR)/crc32c.o $(BUILD_DIR)/wal_io.o $(BUILD_DIR)/recover_core.o -o $@ $(LDLIBS)
+
+$(BUILD_DIR)/bench_crc32c: src/bench_crc32c.c $(BUILD_DIR)/crc32c.o include/crc32c.h include/bb_parse.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) src/bench_crc32c.c $(BUILD_DIR)/crc32c.o -o $@ $(LDLIBS)
 
 test: all
 	$(MAKE) -C tests test

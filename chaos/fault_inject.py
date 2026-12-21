@@ -449,13 +449,16 @@ def schedule(smoke, chosen=None, trial=None, select_mode=None):
                     yield case, mode, index
 
 
-def trial_run(root, case, mode, index, seed, smoke):
+def trial_run(root, case, mode, index, seed, smoke, data_root=None):
     path = root / f"{case}-{mode}-{index}"
     path.mkdir()
     t = Trial(path, case, seed, index, mode)
     t.data["smoke"] = smoke
     if case in ("F2", "F3", "F3b"):
         t.directory = Path(tempfile.mkdtemp(prefix="bb4-fixture-", dir=RAM))
+    elif data_root is not None:
+        t.directory = Path(tempfile.mkdtemp(prefix=f"bb4-{case}-", dir=data_root))
+    t.data["storage"] = "tmpfs" if (case in ("F2", "F3", "F3b") or data_root is None) else "card_ext4"
     try:
         if case == "F1":
             t.replay(smoke)
@@ -492,6 +495,7 @@ def main():
     parser.add_argument("--mode", choices=MODES)
     parser.add_argument("--trial", type=int, help="zero-based trial index")
     parser.add_argument("--full", action="store_true", help="planned repetition counts on tmpfs")
+    parser.add_argument("--data-dir", type=Path, help="optional directory for card-backed F1/F4/F5 WAL fixtures (F2/F3/F3b stay in /dev/shm)")
     args = parser.parse_args()
     jobs = list(schedule(not args.full, args.case, args.trial, args.mode))
     check(jobs, "empty selection")
@@ -511,8 +515,10 @@ def main():
     print(f"Seed: {args.seed}; planned trials: {len(jobs)}", flush=True)
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
+    if args.data_dir is not None:
+        args.data_dir.mkdir(parents=True, exist_ok=True)
     for case, mode, index in jobs:
-        result = trial_run(root, case, mode, index, args.seed, not args.full)
+        result = trial_run(root, case, mode, index, args.seed, not args.full, data_root=args.data_dir)
         print(json.dumps({k: v for k, v in result.items() if k != "processes"}), flush=True)
     print(f"PASS: {len(jobs)} F1-F5 trials; F6 requires isolated CI")
 
