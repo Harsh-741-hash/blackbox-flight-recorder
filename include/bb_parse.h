@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-/* Strict base-10 unsigned 64-bit parser.
+/* Parse a base-10 unsigned 64-bit number.
  * Rejects NULL, empty, leading whitespace, signs (+/-), trailing garbage, ERANGE, and > max_val. */
 static inline bool bb_parse_u64(const char *s, uint64_t *out, uint64_t min_val, uint64_t max_val) {
     if (s == NULL || s[0] == '\0' || s[0] < '0' || s[0] > '9') {
@@ -55,7 +55,7 @@ static inline bool bb_parse_cpu(const char *s, int *out) {
     return true;
 }
 
-/* Strict finite positive double parser (rejects NaN, Inf, <= 0, whitespace, trailing garbage). */
+/* Parse a finite double above 0. Rejects NaN, Inf, whitespace and trailing garbage. */
 static inline bool bb_parse_pos_double(const char *s, double *out) {
     if (s == NULL || s[0] == '\0') {
         return false;

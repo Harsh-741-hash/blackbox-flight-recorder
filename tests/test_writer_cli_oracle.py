@@ -84,7 +84,7 @@ def strict(directory, expected_unique=None, expected_epochs=None):
     return data
 
 
-# ---- Finding 1: Oracle path cannot overwrite existing files/WAL/symlinks/hardlinks ----
+# ---- The oracle path cannot overwrite an existing file or link ----
 
 @pytest.mark.parametrize("role", ["writer", "naive_writer"])
 @pytest.mark.parametrize("kind", ["wal", "discarded", "other", "symlink", "hardlink"])
@@ -131,7 +131,7 @@ def test_oracle_refuses_overwrite_and_preserves_bytes(ring, role, kind):
         strict(wal_dir, expected_unique=10, expected_epochs=1)
 
 
-# ---- Finding 2: Naive writer never overwrites existing recordings ----
+# ---- The naive writer never overwrites a recording ----
 
 def test_naive_writer_preserves_existing_segments(ring):
     _, launch = ring
@@ -151,7 +151,7 @@ def test_naive_writer_preserves_existing_segments(ring):
         assert seg2.exists() and seg2.stat().st_size == 192
 
 
-# ---- Finding 3: Writer does not exit prematurely with slow producers ----
+# ---- The writer waits for a slow producer ----
 
 @pytest.mark.parametrize("role", ["writer", "naive_writer"])
 def test_slow_producer_no_premature_exit(ring, role):
@@ -184,7 +184,7 @@ def test_explicit_exit_on_idle_terminates_paused_producer(ring):
         assert counters(path)[1] == 1
 
 
-# ---- Finding 4: Producer restart & epoch handoff race (deterministic) ----
+# ---- Producer restart and epoch handoff ----
 
 @pytest.mark.parametrize("mode", ["fdatasync-batch", "odirect"])
 def test_producer_restart_epoch_handoff_under_sigstop(ring, mode):
@@ -210,7 +210,7 @@ def test_producer_restart_epoch_handoff_under_sigstop(ring, mode):
         stop_proc(writer)
         # Let p1 finish cleanly (producer_done=1) while writer is frozen on p1's old mapping
         finish(p1, timeout=5.0)
-        # Replacement producer creates new epoch with LOWER sequence numbers (1..7)
+        # The new epoch restarts at lower sequence numbers (1..7)
         p2 = finish(launch("producer", "--count", "7", "--epoch", "402"))
         assert p2["enqueued"] == 7 and counters(path) == (7, 0, 0)
         writer.send_signal(signal.SIGCONT)
@@ -222,7 +222,7 @@ def test_producer_restart_epoch_handoff_under_sigstop(ring, mode):
         strict(wal_dir, expected_unique=17, expected_epochs=2)
 
 
-# ---- Finding 5: Naive writer rotation failure does not SIGSEGV ----
+# ---- A failed rotation does not crash the naive writer ----
 
 def test_naive_writer_rotation_failure_no_segfault(ring):
     path, launch = ring
@@ -252,7 +252,7 @@ def test_naive_writer_rotation_failure_no_segfault(ring):
         assert counters(path)[1] == res["committed"]
 
 
-# ---- Finding 6: Strict numeric CLI parsing ----
+# ---- Number parsing on the command line ----
 
 @pytest.mark.parametrize("role,flag,bad_val", [
     ("writer", "--max-segments", "oops"),
@@ -297,13 +297,12 @@ def test_invalid_numeric_cli_rejected(ring, role, flag, bad_val):
         assert list(Path(d).iterdir()) == [], "invalid CLI args must not touch WAL dir"
 
 
-# ---- Hardening: Zero-TOCTOU oracle fd ownership & failure cleanup ----
+# ---- The oracle is opened once and left in place on failure ----
 
 def test_oracle_single_exclusive_open_no_toctou(ring):
     path, launch = ring
     with TemporaryDirectory(dir=RAM) as d:
-        # 1) Traced run: disable LeakSanitizer ONLY for the incompatible strace subprocess
-        #    while keeping ASan and UBSan enabled.
+        # 1) LeakSanitizer does not work under strace, so turn off only that check here.
         wal_dir = Path(d) / "wal"
         oracle = Path(d) / "oracle.txt"
         trace = Path(d) / "oracle.trace"
@@ -329,7 +328,7 @@ def test_oracle_single_exclusive_open_no_toctou(ring):
         assert unlinks == [], f"unexpected oracle unlink during healthy run: {unlinks}"
         assert oracle.read_text().strip() != ""
 
-        # 2) Equivalent untraced run with inherited environment (preserves full LeakSanitizer coverage).
+        # 2) The same run without strace, so LeakSanitizer covers it too.
         wal_dir2 = Path(d) / "wal2"
         oracle2 = Path(d) / "oracle2.txt"
         finish(launch("producer", "--count", "4", "--epoch", "602"))
@@ -352,6 +351,5 @@ def test_oracle_safe_close_on_startup_timeout(ring, role):
         p = launch(role, "--dir", wal_dir, "--oracle", oracle, "--wait-ring", "50")
         p.communicate(timeout=5.0)
         assert p.returncode == 1
-        # Failure cleanup closes the fd only (never unlinks by pathname) to eliminate deletion races;
-        # the exclusively created oracle file remains safely empty (0 bytes).
+        # Cleanup leaves the empty file (0 bytes), because another file could have that path by now.
         assert oracle.exists() and oracle.stat().st_size == 0

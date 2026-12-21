@@ -2,79 +2,80 @@
 
 Navigation: [README](../README.md) · [Design Decisions](design-decisions.md) · [WAL Format](format.md) · [Technical FAQ](technical-faq.md) · [Benchmark CSV](../results/eval_summary.csv)
 
-This document describes the runtime architecture, process boundaries, memory ordering, durability policies, exact segment-rotation sequence, SHM acknowledgement semantics, and crash-recovery lifecycle of **blackbox-flight-recorder**.
-
-## High-Level Data Flow
+Two processes share a ring in shared memory. The producer fills it and the writer drains it to log files.
 
 ```mermaid
 flowchart LR
-    P["bb_producer (C11)\nCore 0 | CLOCK_MONOTONIC\nshm_unlink + O_CREAT|O_EXCL"] -->|"lock-free SPSC push\n(acquire/release)"| R["POSIX SHM Ring\n--name /bb_ring\n65,536 x 64 B (4 MiB)\ncache-line padded"]
-    R -->|"peek batch\n(tail advances per mode)"| W["bb_writer (C11)\nCore 1 | --seg-bytes\nnone | fdatasync-batch |\nfsync-every | odirect"]
-    W -->|"fdatasync(seg_N), close,\nO_CREAT|O_EXCL seg N+1, fsync(dir_fd)"| D["Segmented WAL\nbb_seg_000001.wal ...\n64 B hdr + 64 B records"]
-    W -.->|"F6 optional oracle:\nsynced_seq=N"| O["Sidecar Oracle\n(separate filesystem)"]
-    D -->|"STRICT (sealed)\nor --crash-tolerant (last)"| V["bb_recover (C11)\nrecover_core.c\nJSON + --dump-last"]
+    P["bb_producer<br/>creates records"] -->|"push"| R["Shared-memory ring<br/>65,536 slots of 64 B"]
+    R -->|"read a batch"| W["bb_writer<br/>syncs to WAL"]
+    W -->|"append"| D["WAL segments<br/>bb_seg_000001.wal ..."]
+    W -.->|"last synced number"| O["Oracle file<br/>F6 tests only"]
+    D -->|"scan"| V["bb_recover<br/>checks and repairs"]
 ```
 
-## Process Boundaries
+The producer removes any old ring and creates a new one, `/bb_ring` by default. It stamps each record with `CLOCK_MONOTONIC`. The writer appends to one segment at a time, up to the size set by `--seg-bytes`. For the F6 tests the oracle file is on a separate filesystem, so they can compare it with what survived.
 
-| Process | Role | Typical Pinning | Privileges |
+## Processes
+
+| Process | Role | Usual core | Privileges |
 |---|---|---|---|
-| `bb_producer` | Generates fixed 64 B telemetry records at `--rate`, stamps `CLOCK_MONOTONIC` ns, computes CRC-32C, and publishes into the SHM ring. | Core 0 | Unprivileged |
-| `bb_writer` | Attaches to the SHM ring, drains records into append-only WAL segments using the selected durability mode, enforces seal-before-rotate and segment retention, and optionally emits `synced_seq=<N>` to an external oracle file. | Core 1 | Unprivileged |
-| `bb_naive_writer` | Deliberately weak reference baseline (`fwrite` + `fflush`, no CRC checking, no `fdatasync`, no `PAD`, no seal-before-rotate). Used for E1/F1/F6 comparison only. | Core 1 | Unprivileged |
-| `bb_recover` | Offline/startup recovery CLI wrapping the pure scanner in `src/recover_core.c`. Validates headers, record CRCs, segment identity, epoch transitions, duplicates, and sequence gaps. | Any | Unprivileged |
+| `bb_producer` | Creates 64 B records at `--rate`, adds a timestamp and a CRC-32C, and puts them in the ring. | Core 0 | Unprivileged |
+| `bb_writer` | Moves records from the ring to log segments. Syncs each segment before starting the next and deletes old ones past the retention limit. Can also write `synced_seq=<N>` to an oracle file. | Core 1 | Unprivileged |
+| `bb_naive_writer` | A weak baseline for E1, F1 and F6. It uses `fwrite` and `fflush`. It never syncs, checks no CRC, adds no padding and does not seal a segment before the next one. | Core 1 | Unprivileged |
+| `bb_recover` | Checks headers, CRCs, segment order, epochs, duplicates and gaps. The writer runs the same code from `src/recover_core.c` at startup. | Any | Unprivileged |
 
-## Shared-Memory SPSC Ring (`include/shm_ring.h`)
+## The shared-memory ring
 
-The ring is mapped with `shm_open()` + `ftruncate()` + `mmap(MAP_SHARED)`. Producer-written and consumer-written hot fields are isolated on separate 64-byte cache lines:
+`include/shm_ring.h` defines the ring. The producer and writer update different counters, and each counter has its own 64-byte cache line. That stops the two cores from slowing each other down.
 
 | Offset | Size | Field | Writer | Ordering |
 |---:|---:|---|---|---|
-| `0` | `8` | `magic` (`0x424253484D303031`) | Producer (stored **last** on init) | `release` store / `acquire` load |
-| `8` | `4` | `version` (`1`) | Producer (init) | Ordered by `magic` |
+| `0` | `8` | `magic` (`0x424253484D303031`) | Producer (stored last on init) | `release` store / `acquire` load |
+| `8` | `4` | `version` (`2`) | Producer (init) | Ordered by `magic` |
 | `12` | `4` | `capacity` (`65536`) | Producer (init) | Ordered by `magic` |
 | `16` | `4` | `record_size` (`64`) | Producer (init) | Ordered by `magic` |
 | `20` | `4` | `producer_done` | Producer | `release` store / `acquire` load |
 | `24` | `8` | `ring_epoch` | Producer (init) | Ordered by `magic` |
 | `32` | `4` | `stop_requested` | Writer | `release` store / `acquire` load |
+| `40` | `8` | `instance_id` | Producer (init, random per ring) | Ordered by `magic` |
 | `64` | `8` | `head` | Producer only | `release` store / `acquire` load |
 | `128` | `8` | `tail` | Consumer only | `release` store / `acquire` load |
 | `192` | `8` | `dropped` | Producer only | `relaxed` |
 | `256` | `4 MiB` | `slots[65536]` | Producer writes slot; consumer reads slot | Synchronized via `head` and `tail` |
 
-Compile-time `_Static_assert`s enforce `ATOMIC_LLONG_LOCK_FREE == 2`, `_Alignof(bb_shm_ring_t) == 64`, exact cache-line offsets, and power-of-two capacity (`65536`).
+The build fails if the 64-bit atomics are not lock-free (`ATOMIC_LLONG_LOCK_FREE == 2`), if the ring is not aligned to 64 bytes, if an offset moves, or if the capacity of 65536 stops being a power of two.
 
-## From capture to recovery
+## How one record moves from the producer to disk
 
-A slot can be free for reuse while its record still waits for a storage sync. Follow one event from the producer to the recovery scan.
+A slot can be free for reuse while its record still waits for a sync.
 
-1. **Offered:** Producer generates a record with monotonic `seq` and attempts to enqueue it.
-2. **Enqueued:** `bb_ring_push()` writes `slots[head & mask]` and release-stores `head + 1`. (If full, `dropped` increments and the event is lost permanently.)
-3. **Observed in SHM:** `bb_writer` peeks the record via `bb_ring_peek_batch_offset()` without advancing `tail`.
-4. **Staged (userspace):** In `odirect` mode, the record is copied into the aligned 4096 B `blk_buf` while remaining unacked in SHM (`skip = writer.staged_count`).
-5. **`write()` completed:** Kernel accepted the bytes (`write()` returned full length). For buffered modes this places bytes in the OS page cache; for `odirect` it submits an aligned 4096 B block bypassing the page cache.
-6. **SHM `tail` advanced:** `bb_ring_commit_tail()` release-stores `tail + ack`. **This does not universally imply `fdatasync()` has completed** (see table below).
-7. **`fdatasync()` completed:** `bb_fdatasync_retry(seg_fd)` returned `0`.
-8. **Durable acknowledgement recorded:** `committed_records` advances, `commit_hist` records latency, and (if `--oracle` is set) `synced_seq=<N>` is appended to the sidecar file.
-9. **Recovered:** `bb_recover` reads the WAL segment after restart/fault and validates header, magic, event type, and CRC-32C.
+1. The producer creates a record with the next `seq` and offers it to the ring.
+2. `bb_ring_push()` copies the record into a slot, then publishes `head + 1` with a release store. If the ring is full, `dropped` goes up and that record is gone.
+3. The writer reads the record with `bb_ring_peek_batch_offset()`. The slot stays in use.
+4. In `odirect` mode the writer copies the record into an aligned 4096 B buffer, `blk_buf`. The original stays in the ring, and `staged_count` tells the next read how many to skip.
+5. `write()` returns. In buffered modes the bytes are now in the page cache. In `odirect` mode a 4096 B block went around the page cache.
+6. `bb_ring_commit_tail()` advances `tail`. In buffered modes the slot can be reused before the data is synced. The table below shows when each mode releases it.
+7. `fdatasync()` returns 0.
+8. The writer adds the record to `committed_records` and stores its latency in `commit_hist`. With `--oracle` it also appends `synced_seq=<N>` to the oracle file.
+9. After a crash, `bb_recover` reads the segment and checks the header, magic, event type and CRC-32C.
 
-Recovery checks the first telemetry sequence of every epoch. With `prev_last_seq = 0` it expects sequence 1. If retention removed an earlier segment, the surviving header supplies the baseline. Use `--continue-seq` with the same epoch and its existing history. A nonzero starting offset with no history is indistinguishable from a missing prefix.
+Recovery checks the first telemetry sequence of every epoch. With `prev_last_seq = 0` it expects sequence 1. If retention removed an earlier segment, the surviving header supplies the baseline. Use `--continue-seq` with the same epoch and its existing history. The writer can stay up during such a restart. It sees the new ring's instance ID, drains the old ring and carries the last sequence forward. If the log starts at a later sequence with no history, recovery cannot tell that from missing records.
 
-### Per-Mode Acknowledgement & Durability Matrix
+### What each mode does
 
 The writer releases ring slots and counts durable records at different points.
 
-| Mode | Underlying Sync Syscall | When SHM `tail` Advances | When Durable Counters / Oracle Advance | Buffered Unsynced Window |
+| Mode | Sync call | When `tail` advances | When the durable counters and oracle advance | What can be unsynced |
 |---|---|---|---|---|
-| `none` | None during append; `fdatasync()` on segment seal only | After `write()` completes | Immediately after `write()` (records **write-return** only, not power-loss durable) | Unbounded until seal/OS writeback |
-| `fdatasync-batch` | Periodic `fdatasync()` (`bb_fdatasync_retry`) every `--sync-ms` | After `write()` completes and any sync due on this append succeeds | After `fdatasync()` succeeds | Nominal synchronization interval of `--sync-ms`. Actual unsynchronized exposure may be longer during scheduling delays, I/O stalls, or synchronization failures. |
-| `fsync-every` *(CLI name)* | **`fdatasync()` (`bb_fdatasync_retry`) after every submitted batch** (not `fsync()`) | After `write()` + `fdatasync()` complete | After `fdatasync()` succeeds | Current in-flight batch only |
-| `odirect` | `4096 B` aligned `O_DIRECT` `write()` + `fdatasync()` | **Only after** both `write()` and `fdatasync()` succeed | After `fdatasync()` succeeds | Staged records remain unacknowledged in SHM until the aligned write and required `fdatasync()` complete successfully. Replay depends on the SHM mapping surviving. |
-| `naive` *(baseline)* | None (`fwrite()` + `fflush()` only) | After `fwrite()` + `fflush()` | Records `fflush()`-return only; no CRC, no seal | Unbounded |
+| `none` | None during append; `fdatasync()` on segment seal only | After `write()` completes | Right after `write()`, so they do not mean the data is on disk | Everything since the last seal or OS writeback |
+| `fdatasync-batch` | `fdatasync()` every `--sync-ms` | After `write()` completes and any sync due on this append succeeds | After `fdatasync()` succeeds | About `--sync-ms` of data. It can be more if the writer is delayed, the card stalls or a sync fails. |
+| `fsync-every` | `fdatasync()` after every batch, despite the name | After `write()` + `fdatasync()` complete | After `fdatasync()` succeeds | The batch being written |
+| `odirect` | `4096 B` aligned `O_DIRECT` `write()` + `fdatasync()` | After both `write()` and `fdatasync()` succeed | After `fdatasync()` succeeds | The block being filled. Its records stay in the ring until the sync succeeds, so a restarted writer can replay them if the ring survives. |
+| `naive` | None (`fwrite()` + `fflush()` only) | After `fwrite()` + `fflush()` | After `fflush()`, with no sync | Everything |
 
-*Note on OS power loss:* If the entire machine loses power, the volatile POSIX SHM ring disappears. Only data actually persisted to non-volatile storage before power loss can be recovered. Process-kill (`SIGKILL`) tests do not lose the OS page cache.
+If the machine loses power, the ring is gone and only data already on the card can be recovered. Killing the process with `SIGKILL` is a milder test because the page cache survives.
 
-## Epoch Handoff & Restart Lifecycle
+## Restarting the producer
 
 ```mermaid
 sequenceDiagram
@@ -84,39 +85,40 @@ sequenceDiagram
     participant WAL as WAL Directory
 
     P1->>SHM: Create ring (epoch=E1), push seq 1..N
-    W->>SHM: Peek & write records
+    W->>SHM: Read records
     W->>WAL: bb_seg_000001.wal (epoch=E1)
     P1->>SHM: producer_done = 1 (release)
-    W->>WAL: Drain remaining, fdatasync(seg_1), close
+    W->>WAL: Drain the rest, sync and close segment 1
     Note over SHM: New producer restarts
-    P1->>SHM: shm_unlink + O_CREAT|O_EXCL (epoch=E2)
-    W->>SHM: Detect ring_epoch != E1 (inequality only)
-    W->>WAL: O_CREAT|O_EXCL bb_seg_000002.wal, fsync(dir_fd)
+    P1->>SHM: Replace the ring (epoch=E2)
+    W->>SHM: Detect new epoch or instance_id
+    W->>WAL: Create bb_seg_000002.wal, sync the directory
 ```
 
-- Epochs are compared strictly for **inequality** (`ring_epoch != current_epoch`), because `CLOCK_REALTIME` can step on hardware without a battery-backed RTC.
-- Segments are ordered strictly by monotonic `segment_id` (`1, 2, 3, ...`), never by wall-clock timestamps.
-- `prev_last_seq` carries forward the last non-`PAD` sequence number only within the same epoch; across an epoch change it resets to `0`.
+- The writer only asks whether the epoch changed. It never asks which epoch is larger, because the clock can jump on a board without a battery-backed RTC. A changed `instance_id` also means a new ring, even if the epoch is the same.
+- Segments are ordered by `segment_id` (1, 2, 3, ...). Timestamps play no part.
+- `prev_last_seq` holds the last telemetry sequence of the previous segment. It resets to 0 when the epoch changes.
 
-## Exact Segment Rotation & Retention Sequence (`src/wal_io.c`)
+## Rotating and deleting segments
 
-Normal rotation (`bb_wal_writer_open_next_seg` + `bb_wal_writer_seal_current`):
+The code is in `src/wal_io.c`, in `bb_wal_writer_seal_current` and `bb_wal_writer_open_next_seg`. The writer does this in order:
 
-1. Flush pending records (in `odirect`, pad any partial 4096 B block with `BB_EVT_PAD` and call `write()` + `fdatasync()`).
-2. Call `bb_fdatasync_retry(seg_N_fd)` — **even in `none` mode** — and record elapsed time in `seal_hist`.
-3. Call `account_file_sync()` (updates `synced_records`, `committed_records` for non-`none` modes, `commit_hist`, and pending retention if `pending_sync_seq != 0`).
-4. For non-`none` modes, append `synced_seq=<N>` to the oracle sidecar if configured.
-5. Close `seg_N_fd`.
-6. Create `bb_seg_(N+1).wal` exclusively (`O_CREAT | O_EXCL | O_WRONLY`, plus `O_DIRECT` in `odirect` mode).
-7. Call `bb_fsync_retry(dir_fd)` immediately after creation so the new directory entry is durable.
-8. Header handling: in `odirect` mode, stage the 64 B header in `blk_buf` (written once with first records or `PAD` on seal); in buffered modes, write the 64 B header immediately via `bb_write_all()`.
-9. Set `retention_pending = (max_segments != 0)`. Old segments are evicted **only after** the new segment contains successfully synced telemetry (`pending_sync_seq != 0`): empty header-only or `PAD`-only segments are unlinked first, then the oldest excess telemetry segments, followed by `bb_fsync_retry(dir_fd)`.
+1. Flush pending records. In `odirect` mode, fill a partial 4096 B block with `PAD` records, then write and sync it.
+2. Sync segment N in every mode, `none` included, and record the time in `seal_hist`.
+3. Update the counters and latency histogram in `account_file_sync()`. If this sync covered new telemetry (`pending_sync_seq != 0`), delete any old segments that are due.
+4. Append `synced_seq=<N>` to the oracle file if there is one. `none` mode skips this step.
+5. Close segment N.
+6. Create segment N+1 with `O_CREAT | O_EXCL`, so an existing file is never overwritten.
+7. Sync the directory, so the new file name survives a power cut.
+8. Write the 64 B header. In `odirect` mode it waits in `blk_buf` and goes out with the first block.
+9. Mark old segments for deletion if `max_segments` is set (`max_segments != 0`). The writer deletes them once the new segment holds synced telemetry. Segments with only a header or `PAD` records go first, then the oldest telemetry. Then it syncs the directory again.
 
-## Startup Recovery Lifecycle (Differs from Normal Rotation)
+## What the writer does at startup
 
-On startup, `bb_writer` cannot know whether the prior shutdown was clean, so it:
-1. Runs `bb_recover_dir(dir, BB_RECOVER_CRASH_TOLERANT, repair=true)`.
-2. Copies any discarded tail bytes from the final segment to `bb_seg_<id>.wal.discarded`, truncates to `repair_offset`, calls `fdatasync(seg_fd)`, and calls `fsync(dir_fd)`.
-3. Removes a trailing `0`-byte final segment (preserving any `.wal.discarded` evidence) so it can never become a corrupt non-final segment.
-4. Calls `bb_seal_existing_last_segment()` (`fdatasync(seg_fd)` + `close()` + `fsync(dir_fd)`) on the surviving previous segment before creating `segment_id + 1`.
-5. Verifies the repaired directory passes `STRICT` rules (`exit 0` or `2`, never `3`) before accepting new writes.
+The writer cannot know whether the last shutdown was clean. Before it writes anything new, it does the following:
+
+1. Scans the directory in crash-tolerant mode without changing it. If valid records follow a damaged nonzero slot in the final segment, the writer exits 3. Pass `--accept-discard` to repair anyway.
+2. Copies any unusable tail of the final segment to `bb_seg_<id>.wal.discarded`, cuts it off, and syncs the file and the directory. It prints the discarded counts and the backup path to stderr.
+3. Removes a 0-byte final segment and keeps its `.wal.discarded` file. An empty file in the middle of the log would count as corruption.
+4. Checks that the repaired log passes strict recovery with exit code 0 or 2. Code 3 stops the writer.
+5. Syncs the last surviving segment and the directory, then creates `segment_id + 1`.

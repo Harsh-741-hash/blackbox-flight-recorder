@@ -82,7 +82,7 @@ uint32_t bb_crc32c_sw_update(uint32_t prev_crc, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = ~prev_crc;
 
-    /* Align to 8-byte boundary for slice-by-8 */
+    /* slice-by-8 reads 8 aligned bytes at a time. */
     while (len > 0 && (((uintptr_t)p & 7u) != 0u)) {
         crc = g_crc_table[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
         len--;

@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# Black-Box Flight Recorder — polished 3-pane tmux demo (RAM-backed tmpfs fixture).
-# Demonstrates genuine execution of:
-#   Scene 1: Normal telemetry streaming + live SHM ring + live oracle synced_seq
-#   Scene 2: SIGKILL on bb_writer -> real SHM ring backlog accumulation (~34%)
-#   Scene 3: Replacement bb_writer restart -> real backlog drainage & seal
-#   Scene 4: Strict recovery verification (explicit non-assert checks, PYTHONOPTIMIZE-safe)
-#   Scene 5: Single-bit flip in isolated copy of sealed seg 1 -> STRICT exit 3 CRC catch
-#   Scene 6: Aligned 10-record table from genuine bb_recover --dump-last 10
-#   Scene 7: Final verification card ending on Done
+# A demo in 3 tmux panes, running the real programs in RAM.
+#   Scene 1: records stream through the ring to the log
+#   Scene 2: SIGKILL the writer and watch the ring fill (~34%)
+#   Scene 3: a new writer drains the backlog
+#   Scene 4: strict recovery checks the log
+#   Scene 5: flip one bit in a copy of segment 1, and the CRC check exits 3
+#   Scene 6: the last 10 records from bb_recover --dump-last 10
+#   Scene 7: a summary card
 #
-# Note: Isolated tmpfs fixture (process-crash & CRC detection demo, NOT physical
-# microSD power-loss resilience). Leaves zero stale sessions, files, or SHM objects.
+# This shows a process crash and a damaged record. It says nothing about power cuts.
+# It removes its tmux session, files and ring when it ends.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -86,7 +85,7 @@ echo "INITIALIZING" > "${STATUS_FILE}"
 echo "${ORACLE1}" > "${ORACLE_ACTIVE}"
 export PS1='$ '
 
-# ---- LEFT PANE: 01 LIVE TELEMETRY (real SHM ring counters) ----
+# ---- Left pane: ring counters ----
 cat > "${WORK}/left.sh" <<'EOF'
 #!/usr/bin/env bash
 set -u
@@ -126,7 +125,7 @@ done
 EOF
 chmod +x "${WORK}/left.sh"
 
-# ---- TOP-RIGHT PANE: 02 WAL WRITER (real segment files + real oracle synced_seq) ----
+# ---- Top right pane: segment files and the oracle ----
 cat > "${WORK}/top.sh" <<'EOF'
 #!/usr/bin/env bash
 set -u
@@ -171,7 +170,7 @@ done
 EOF
 chmod +x "${WORK}/top.sh"
 
-# ---- BOTTOM-RIGHT PANE: 03 FAULT & RECOVERY (genuine commands + explicit non-assert checks) ----
+# ---- Bottom right pane: faults and recovery ----
 cat > "${WORK}/main.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -214,7 +213,7 @@ warn(){ printf '\033[1;33m%s\033[0m\n' "\$1"; }
 bad() { printf '\033[1;31m%s\033[0m\n' "\$1"; }
 dim() { printf '\033[2m%s\033[0m\n' "\$1"; }
 
-# ---- SCENE 1: NORMAL OPERATION ----
+# ---- Scene 1: normal operation ----
 clear; hdr; echo
 say "BLACK BOX FLIGHT RECORDER"
 dim "Crash-safe telemetry logging on Raspberry Pi 5"
@@ -239,7 +238,7 @@ echo "\$ bb_writer --mode fdatasync-batch --seg-bytes 65536"
 dim "Streaming to isolated RAM-backed tmpfs fixture..."
 sleep 2.1
 
-# ---- SCENE 2: WRITER CRASH (SIGKILL) ----
+# ---- Scene 2: writer crash ----
 clear; hdr; echo
 warn "FAULT 01 — WRITER TERMINATED"
 echo "\$ kill -9 \${W1_PID}"
@@ -258,7 +257,7 @@ bad "bb_writer terminated (exit \${W1_RC}, SIGKILL)"
 dim "Producer still live — SHM ring buffering backlog..."
 sleep 2.4
 
-# ---- SCENE 3: AUTOMATIC RESTART & DRAIN ----
+# ---- Scene 3: restart and drain ----
 clear; hdr; echo
 warn "RESTARTING WRITER"
 dim "Auto-repairing WAL & draining buffered telemetry..."
@@ -276,7 +275,7 @@ echo "DRAINING BACKLOG" > "\${STATUS_FILE}"
 wait "\${P_PID}"
 wait "\${W2_PID}"
 
-# ---- SCENE 4: VERIFY ALL RECOVERY INVARIANTS (BEFORE publishing RECOVERY VERIFIED) ----
+# ---- Scene 4: check the recovered log ----
 echo "VERIFYING RECOVERY" > "\${STATUS_FILE}"
 "\${BIN}/bb_recover" --dir "\${WAL_DIR}" --json > "\${FINAL_JSON}"
 clear; hdr; echo
@@ -323,14 +322,14 @@ print(f" Duplicates         {r['dup_seqs']:>10,}")
 print(f" CRC errors         {r['crc_errors']:>10,}")
 print(f" STRICT exit code   {r['exit_code']:>10,}")
 print()
-print("\033[1;32mZERO PERMANENT LOSS\033[0m")
+print("\033[1;32m0 lost, 0 duplicates\033[0m")
 print("\033[2m(RAM process-crash demo; not power loss)\033[0m")
 PY
-# Publish RECOVERY VERIFIED strictly AFTER all checks succeeded!
+# Every check above has passed, so it is safe to say so.
 echo "RECOVERY VERIFIED" > "\${STATUS_FILE}"
 sleep 3.0
 
-# ---- SCENE 5: DELIBERATE SINGLE-BIT CORRUPTION (ISOLATED COPY) ----
+# ---- Scene 5: flip one bit in a copy ----
 clear; hdr; echo
 warn "FAULT 02 — SINGLE-BIT CORRUPTION"
 cp -r "\${WAL_DIR}" "\${CORRUPT_DIR}"
@@ -386,7 +385,7 @@ print("\033[2mIntact WAL untouched (SHA256 verified).\033[0m")
 PY
 sleep 3.0
 
-# ---- SCENE 6: LAST 10 RECOVERED RECORDS (--dump-last 10) ----
+# ---- Scene 6: last 10 records ----
 "\${BIN}/bb_recover" --dir "\${WAL_DIR}" --dump-last 10 > "\${DUMP_TXT}"
 clear; hdr; echo
 say "RECOVERED TELEMETRY (--dump-last 10)"
@@ -412,7 +411,7 @@ for seq, etype, spd, rpm, tdc in rows:
 PY
 sleep 3.2
 
-# ---- SCENE 7: FINAL VERIFICATION CARD (all values derived from actual checks) ----
+# ---- Scene 7: summary, using the values checked above ----
 clear; hdr; echo
 python3 - "\${P_LOG}" "\${FINAL_JSON}" "\${CORR_JSON}" <<'PY'
 import json, sys
@@ -445,15 +444,15 @@ sleep 3.5
 EOF
 chmod +x "${WORK}/main.sh"
 
-# Launch dedicated 3-pane tmux session (108x30 for crisp, readable README display)
-# Use explicit -l sizes (not deprecated -p %) so detached tmux 3.1–3.5 never fails with "size missing".
+# 108x30 stays readable in the README. The panes use -l because -p fails with
+# "size missing" in a detached session on tmux 3.1–3.5.
 tmux new-session -d -s "${SESSION}" -x 108 -y 30 "bash '${WORK}/left.sh' '${RING_PATH}' '${DONE_FLAG}'"
 tmux set-option -t "${SESSION}" status off >/dev/null
 tmux split-window -h -t "${SESSION}:0.0" -l 62 "bash '${WORK}/top.sh' '${WAL_DIR}' '${STATUS_FILE}' '${ORACLE_ACTIVE}' '${DONE_FLAG}'"
 tmux split-window -v -t "${SESSION}:0.1" -l 20 "bash '${WORK}/main.sh'"
 tmux select-pane -t "${SESSION}:0.2"
 
-# Correct exit-status capture (no `if !` inversion bug!)
+# `if !` would replace the exit status, so save it first.
 ATTACH_RC=0
 tmux attach-session -t "${SESSION}" || ATTACH_RC=$?
 

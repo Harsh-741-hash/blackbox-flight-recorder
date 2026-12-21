@@ -370,13 +370,12 @@ def validate_trace(text, directory, segments, cap, min_bytes=4097):
     openat(seg, O_CREAT) -> fsync(dir) -> write/pwrite64 (>= min_bytes) -> fdatasync(seg)
     -> (if seg > cap) unlink(seg-cap) -> fsync(dir).
 
-    Rejects premature unlink before replacement telemetry write + fdatasync, even if
-    the same victim path appears multiple times in the trace.
+    An old segment must not be unlinked before the new one holds synced telemetry, even
+    if the same path appears more than once in the trace.
 
-    Limitation: strace syscall byte counts alone cannot prove payload bytes are
-    non-PAD telemetry without full payload capture (prohibitive overhead on Pi).
-    rotate() therefore pairs this ordering check with post-run segment sizes,
-    STRICT recovery, and exact sequence continuity verification."""
+    strace shows byte counts but not whether the bytes are PAD, and capturing the payload
+    is too slow on the Pi. So rotate() also checks the segment sizes, runs a strict
+    recovery and checks that no sequence is missing."""
     lines = text.splitlines()
     cursor = 0
     unlinked_at = {}

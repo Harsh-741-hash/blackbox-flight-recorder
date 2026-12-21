@@ -190,7 +190,7 @@ def test_failed_order_is_not_a_pass(tmp_path):
     pad_only = [ln.replace("8256", "4096") if f"<{b}>" in ln and "8256" in ln else ln for ln in lines]
     with pytest.raises(fi.Failure, match="genuine telemetry"):
         fi.validate_trace("\n".join(pad_only), d, 2, 1)
-    # Premature unlink BEFORE replacement fdatasync must fail
+    # An unlink before the replacement's fdatasync must fail
     premature = [
         f'openat(0, "{a}", O_CREAT) = 4',
         directory,

@@ -6,7 +6,7 @@
 
 /* Fixed-memory log-linear histogram: 32 octaves x 8 linear sub-buckets/octave = 256 counters (2 KiB).
  * Covers [0, 2^32) ns (~4.29 s). Worst-case relative bin width is 1/8 = 12.5% (+-6.25% midpoint).
- * Samples >= 2^32 ns increment overflow_count and are still captured exactly by max_ns. */
+ * Samples >= 2^32 ns only raise overflow_count, but max_ns keeps the exact maximum. */
 
 #define BB_HIST_OCTAVES     32u
 #define BB_HIST_SUB_BUCKETS 8u
@@ -87,8 +87,8 @@ static inline uint64_t bb_hist_bucket_hi(unsigned idx) {
     return (1ULL << k) + (((uint64_t)sub >> (3u - k)) + 1ULL);
 }
 
-/* Return quantile estimate (0.0 <= q <= 1.0) using bucket midpoint.
- * Returns 0 if empty; returns exact max_ns if quantile lands in overflow. */
+/* Estimate a quantile (0.0 <= q <= 1.0) from the bucket midpoint.
+ * Returns 0 if empty, and max_ns if the quantile lands in overflow. */
 static inline uint64_t bb_hist_quantile(const bb_latency_hist_t *h, double q) {
     if (h->count == 0ULL) {
         return 0ULL;

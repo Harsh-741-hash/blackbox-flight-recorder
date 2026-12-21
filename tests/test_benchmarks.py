@@ -156,7 +156,7 @@ def test_failed_run_accounting_and_unknown_block_counter(tmp_path):
     st.reserve_run("E1-bad", projected_logical_bytes=1200, sec_before=100)
     st.record_failed_run("E1-bad", "timeout", logical_bytes_est=1200, block_bytes=2048,
                          block_unknown=False, error="TimeoutExpired")
-    # Reload across resume: failed run must NOT be completed and budget must NOT be reclaimed
+    # Reload across resume: a failed run must not count as completed or give its budget back
     st2 = rb.CampaignState(sp_path, logical_cap=5000, block_abort=10_000)
     assert not st2.is_done("E1-bad")
     assert st2.data["pending_runs"] == {}
@@ -166,7 +166,7 @@ def test_failed_run_accounting_and_unknown_block_counter(tmp_path):
     assert st2.data["block_bytes_cumulative"] == 2048
     assert len(st2.data["failed_runs"]) == 1
 
-    # Unknown block counter must NOT silently record 0
+    # An unknown block counter must not be recorded as 0
     st2.reserve_run("E3-bad", projected_logical_bytes=500, sec_before=104)
     st2.record_failed_run("E3-bad", "failed", logical_bytes_est=500, block_bytes=None,
                           block_unknown=True, error="GuardError")
@@ -226,7 +226,7 @@ def test_pending_reservation_survives_restart_and_blocks_cap(tmp_path):
     with pytest.raises(rb.BudgetAbort, match="pending"):
         reloaded.check_projection(30, "next")
     assert reloaded.data["aborted"] is True
-    # Reservation is NOT silently discarded after abort
+    # The reservation must survive an abort
     reloaded2 = rb.CampaignState(sp_path, logical_cap=100, block_abort=10_000)
     assert "E1-crash" in reloaded2.data["pending_runs"]
 
@@ -334,7 +334,7 @@ def test_active_e4_periodic_checks_and_restart_isolation(tmp_path):
     # A second experiment cannot start while E4 is pending
     with pytest.raises(rb.BudgetAbort, match="pending"):
         st.check_projection(100, "other-exp")
-    # Restarting with unresolved E4 reservation MUST fail closed (process-local ownership lost)
+    # A restart must refuse to run while an old E4 reservation is unresolved
     reloaded = rb.CampaignState(sp_path, logical_cap=1_000_000_000, block_abort=10_000)
     with pytest.raises(rb.BudgetAbort, match="pending"):
         reloaded.check_block_limit(512, label="E4-periodic", active_run_id="E4-soak-600s")
@@ -452,12 +452,12 @@ def test_hist_overflow_all_requested_censored():
 
 
 def test_hist_max_equal_valid_percentile_not_overflow():
-    # Equal to max_ns does NOT imply overflow when overflow_count == 0 and value < 2^32 ns
+    # A value equal to max_ns is in range when overflow_count == 0 and value < 2^32 ns
     assert ar.quantile_overflowed(381_195_000, 0.999, count=500000, overflow_count=0) is False
 
 
 def test_hist_mixed_reps_exact_median_preserved():
-    # Like E1 odirect-10ms p50: 2/3 in-range, 1/3 overflow -> true median is strictly determined by in-range values.
+    # Like E1 odirect-10ms p50: 2/3 in-range, 1/3 overflow -> the in-range values settle the median.
     val, status = ar.classify_quantile_series([
         {"value_ns": 4_160_750_000, "q": 0.50, "count": 221695, "overflow_count": 48803, "max_ns": 4_678_368_000},
         {"value_ns": 4_160_750_000, "q": 0.50, "count": 211263, "overflow_count": 56023, "max_ns": 4_625_685_000},
@@ -593,6 +593,32 @@ def test_archive_rejects_changed_csv_before_writing(tmp_path, monkeypatch):
         ar.main()
     assert exc.value.code == 2
     assert output.read_text() == "original"
+
+
+def test_labeled_csv_keeps_every_archived_value():
+    import csv
+    with (ROOT / "results/eval_summary.csv").open(newline="", encoding="utf-8") as f:
+        archived = list(csv.DictReader(f))
+    tracked = (ROOT / "results/eval_summary_v2.csv").read_bytes().decode("utf-8")
+    assert tracked == ar.csv_text(ar.current_schema(archived), ar.CURRENT_FIELDS)
+    labeled = list(csv.DictReader(tracked.splitlines()))
+    assert len(labeled) == len(archived) and "Phase" not in tracked
+    for old, new in zip(archived, labeled):
+        for name in ar.FIELDS:
+            if name in ("status", "notes", "drops_total"):
+                continue
+            assert new[ar.RENAMED.get(name, name)] == old[name]
+        lost, drops = new["lost_acked"], new["drops_total"]
+        assert (lost, drops) == ((old["drops_total"], "") if old["experiment"] == "F6"
+                                 else ("", old["drops_total"]))
+
+
+def test_labeled_csv_requires_archived_inputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["analyze", "--raw-dir", str(tmp_path),
+                                     "--labeled-csv", str(tmp_path / "labeled.csv")])
+    with pytest.raises(SystemExit) as exc:
+        ar.main()
+    assert exc.value.code == 2 and not list(tmp_path.iterdir())
 
 
 def test_custom_ramp_keeps_legend(tmp_path, monkeypatch):

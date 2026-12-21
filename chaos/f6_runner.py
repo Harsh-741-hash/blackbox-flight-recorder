@@ -1,4 +1,4 @@
-"""F6: Linux block-layer sync discipline, not a physical power-cut model.
+"""F6: drop writes in the block layer and check what survived. This is no power-cut test.
 
 No externally supplied device, mountpoint or image paths. Format a new regular
 file before attaching it. Only the generated dm mapping is mounted.
@@ -98,7 +98,7 @@ class Mapping:
         table = (f"flakey {self.loop} 0 0 3600 1 drop_writes" if drop
                  else f"linear {self.loop} 0")
         self.dm("load", "--table", f"0 {SIZE//512} {table}")
-        # A normal filesystem freeze would flush precisely the dirty data
+        # A normal filesystem freeze would flush the dirty data
         # whose loss in the unsynced control is being measured.
         opts = ("--noflush", "--nolockfs") if drop else ()
         self.suspended = True
@@ -145,7 +145,7 @@ def disposable(t):
     complete = False
     try:
         # Defer ordinary cancellation only while acquiring named resources
-        # so cleanup knows exactly which loop and mapping belong to us.
+        # so cleanup knows which loop and mapping belong to us.
         with defer_interrupts():
             m.attach()
         yield m

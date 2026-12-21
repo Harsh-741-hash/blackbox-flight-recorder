@@ -1,7 +1,6 @@
-/* E2: CRC-32C software LUT (slice-by-8) vs. ARMv8 hardware (__crc32cd) benchmark.
- * Runs entirely in RAM (0 B microSD writes).
- * Measures 10,000,000 x 64-byte record checksums (640 MB total) per mode and verifies
- * exact SW == HW output parity before reporting throughput. */
+/* E2: compare the slice-by-8 CRC-32C with the ARMv8 instruction (__crc32cd).
+ * Runs in RAM and writes 0 B to the card. Each mode checksums 10,000,000 x 64-byte
+ * records (640 MB). Both must give the same result before a speed is reported. */
 
 #include "bb_parse.h"
 #include "crc32c.h"
@@ -61,7 +60,7 @@ static uint32_t run_mode(const uint8_t *buf, size_t n_buf_recs, uint64_t total_r
 
 int main(int argc, char **argv) {
     uint64_t total_recs = 10000000ULL;
-    size_t buf_recs = 1048576u; /* 64 MiB working set in RAM, looped cleanly */
+    size_t buf_recs = 1048576u; /* 64 MiB, reused in a loop */
     int cpu_core = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -101,7 +100,7 @@ int main(int argc, char **argv) {
         perror("malloc");
         return 1;
     }
-    /* Deterministic pseudo-random payload */
+    /* Pseudo-random, and the same on every run. */
     uint64_t x = 0x9E3779B97F4A7C15ULL;
     for (size_t i = 0; i < buf_bytes / 8u; i++) {
         x ^= x >> 12;

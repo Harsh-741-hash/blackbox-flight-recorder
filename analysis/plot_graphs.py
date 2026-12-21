@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Generate all 4 benchmark Matplotlib figures.
+"""Draw the 4 benchmark figures.
 
-Default mode (works from a completely clean checkout with no private raw logs):
+From the tracked data:
     python3 analysis/plot_graphs.py
 
-Advanced mode (regenerate from immutable raw JSONL + saved F6 CI log):
-    python3 analysis/plot_graphs.py --raw-dir results/phase5_raw --f6-log /path/to/f6_trials.log
+From raw logs and a saved F6 log:
+    python3 analysis/plot_graphs.py --raw-dir my-logs --f6-log my-f6.log
 
-Visual integrity:
+Reading the figures:
   - Hatched bars mark lower bounds when overflow prevents an exact median.
   - Mixed runs with a known median omit the unknown upper range.
-  - Clearly distinguishes durable_commit vs write_return_only (none) vs flush_return_only (naive).
+  - Labels show where latency ends: durable_commit, write_return_only (none) or flush_return_only (naive).
 """
 import argparse
 import json
@@ -138,7 +138,7 @@ def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS, *, v1=False):
 
     fig.suptitle(
         "E1 — Durability vs. Throughput & Latency (median & [min, max], 3 reps)\n"
-        "fsync-batch1 omitted: r0 timed out at 60 s (~1.2 MB logical / ~306.5 MB blk, ~255x est.); r1/r2 skipped (budget protection)"
+        "fsync-batch1 omitted: r0 timed out at 60 s (~1.2 MB logical / ~306.5 MB blk, ~255x est.); r1/r2 skipped to limit card wear"
         if v1 else "E1 — Throughput and latency (median and range)",
         fontsize=10.3,
     )
@@ -167,7 +167,7 @@ def plot_e1b(e1b_entries, out_dir, *, v1=False):
     if v1:
         ax.text(
             0.02, 0.96,
-            "fsync-batch1 (5k/10k/20k) intentionally omitted\nunder approved 5.00 GB budget protection",
+            "fsync-batch1 (5k/10k/20k) skipped to limit\ncard wear (5 GB block-write cap)",
             transform=ax.transAxes, va="top", fontsize=8.5,
             bbox=dict(boxstyle="round,pad=0.3", facecolor="#fff3cd", edgecolor="#856404", alpha=0.9),
         )

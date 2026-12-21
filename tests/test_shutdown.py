@@ -392,3 +392,94 @@ def test_retained_continuation_uses_header_baseline(ring, removed):
         report = json.loads(result.stdout)
         assert result.returncode == (2 if removed else 0)
         assert report["missing_events"] == removed and report["seq_gaps"] == int(removed > 0)
+
+
+def damaged_final_segment(launch, root, damage):
+    """Seal 2,000 records, damage slot 100, and queue a new producer epoch."""
+    finish(launch("producer", "--epoch", "111", "--count", "2000"))
+    finish(launch("writer", "--dir", root, "--exit-on-idle", "0"))
+    seg = root / "bb_seg_000001.wal"
+    data = bytearray(seg.read_bytes())
+    assert len(data) == 64 * 2001
+    offset = 64 * 100
+    if damage == "bit flip":
+        data[offset + 30] ^= 1
+    else:
+        data[offset:offset + 64] = bytes(64)
+    seg.write_bytes(data)
+    report = sp.run([BIN / "bb_recover", "--dir", root, "--strict"], capture_output=True, timeout=5)
+    assert report.returncode == 3
+    assert json.loads(report.stdout)["valid_after_discard"] == 1900
+    finish(launch("producer", "--epoch", "222", "--count", "500"))
+    return seg, bytes(data), offset
+
+
+def restart_writer(launch, root, *flags):
+    writer = launch("writer", "--dir", root, "--exit-on-idle", "0", *flags)
+    out, err = writer.communicate(timeout=8)
+    return writer.returncode, out, err
+
+
+def check_repaired(root, seg, data, offset, result):
+    rc, out, err = result
+    assert rc == 0 and json.loads(out)["committed"] == 500
+    backup = Path(str(seg) + ".discarded")
+    lines = err.splitlines()
+    assert len(lines) == 1 and str(backup) in lines[0]
+    assert "discarded_records=1901 " in lines[0]
+    assert f"discarded_tail_bytes={len(data) - offset} " in lines[0]
+    assert seg.read_bytes() == data[:offset] and backup.read_bytes() == data[offset:]
+
+
+def test_startup_refuses_to_discard_valid_records(ring):
+    _, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        root = Path(directory)
+        _, _, offset = damaged_final_segment(launch, root, "bit flip")
+        before = {p.name: p.read_bytes() for p in root.iterdir()}
+        rc, _, err = restart_writer(launch, root)
+        assert rc == 3
+        assert "bb_seg_000001.wal" in err and f"offset {offset} " in err and "1900 valid records" in err
+        assert {p.name: p.read_bytes() for p in root.iterdir()} == before
+
+
+def test_accept_discard_repairs_and_reports(ring):
+    _, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        root = Path(directory)
+        damaged = damaged_final_segment(launch, root, "bit flip")
+        check_repaired(root, *damaged, restart_writer(launch, root, "--accept-discard"))
+
+
+def test_zero_hole_still_repairs_at_startup(ring):
+    _, launch = ring
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        root = Path(directory)
+        damaged = damaged_final_segment(launch, root, "zero hole")
+        check_repaired(root, *damaged, restart_writer(launch, root))
+
+
+@pytest.mark.parametrize("mode", ["fdatasync-batch", "odirect"])
+def test_same_epoch_producer_restart(ring, mode):
+    path, launch = ring
+    with TemporaryDirectory(dir=os.getenv("BB_EXT4_DIR") if mode == "odirect" else "/dev/shm") as directory:
+        writer = launch("writer", "--dir", directory, "--mode", mode, "--exit-on-idle", "3000")
+        first = launch("producer", "--epoch", "7", "--continuous", "--rate", "1000")
+        time.sleep(1)
+        first.kill()
+        assert first.wait(timeout=5) == -signal.SIGKILL
+        a = counters(path)[0]
+        assert 0 < a < 2000
+        second = finish(launch("producer", "--epoch", "7", "--continue-seq", "2000",
+                               "--count", "500", "--rate", "1000"))
+        assert second["enqueued"] == 500 and second["dropped"] == 0
+        out, err = writer.communicate(timeout=10)
+        assert writer.returncode == 0, err
+        assert json.loads(out)["committed"] == a + 500
+        assert len(err.splitlines()) == 1 and "switching ring: epoch 7 -> 7, instance " in err
+        result = sp.run([BIN / "bb_recover", "--dir", directory, "--strict"],
+                        capture_output=True, timeout=5)
+        r = json.loads(result.stdout)
+        assert result.returncode == 2 and r["epochs"] == 1
+        assert r["unique_telemetry_records"] == a + 500 and r["dup_seqs"] == 0
+        assert r["seq_gaps"] == 1 and r["missing_events"] == 2000 - a

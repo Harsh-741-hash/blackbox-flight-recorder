@@ -264,6 +264,15 @@ static void test_full_and_drop_and_epoch(void) {
         free(ring);
         exit(1);
     }
+    uint64_t first_instance = bb_ring_instance(ring);
+    bool same_ring_replaced = bb_ring_replaced(ring, 42ULL, first_instance);
+    bb_ring_init_local(ring, 42ULL);
+    if (first_instance == 0ULL || bb_ring_instance(ring) == 0ULL || same_ring_replaced ||
+        !bb_ring_replaced(ring, 42ULL, first_instance)) {
+        fprintf(stderr, "FAIL: ring instance check broken\n");
+        free(ring);
+        exit(1);
+    }
 
     bb_record_t rec;
     uint64_t attempts = 0;
@@ -299,7 +308,7 @@ static void test_full_and_drop_and_epoch(void) {
         exit(1);
     }
 
-    /* Peek 5 WITHOUT committing tail must return the exact same 5 records */
+    /* Tail has not moved, so another peek of 5 must return the same 5 records */
     bb_record_t peeked[5];
     size_t n1 = bb_ring_peek_batch(ring, peeked, 5u);
     size_t n2 = bb_ring_peek_batch(ring, peeked, 5u);

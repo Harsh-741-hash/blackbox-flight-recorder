@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Aggregate benchmark JSONL records and an optional F6 CI log into results/eval_summary.csv
-and export a sanitized public results/plot_data.json for clean-checkout plotting.
+and results/plot_data.json, which the plots read.
 
-Evidence & statistics policy:
   - Raw JSONL files are never modified.
-  - Reports per-run MEDIAN and [min, max] range across repetitions (never averages percentiles).
-  - Evaluates histogram overflow per run using bb_hist_quantile()'s rank calculation
-    (target = max(1, int(q * count)); censored if target > count - overflow_count or val >= 2^32 ns).
-  - Never reports an overflow fallback max_ns as an exact percentile.
-  - Preserves valid in-range percentiles and explicitly flags mixed-censoring aggregates.
-  - Separates measured logical bytes, reconstructed/estimated logical bytes, and measured block-layer bytes.
-  - Explicitly labels latency_kind: durable_commit vs write_return_only vs flush_return_only.
-  - Explicitly labels experiment status: completed, timeout_60s_saturated, skipped_budget_protection, reused_ci_phase4.
-  - Clearly distinguishes Pi microSD ext4, Pi RAM/tmpfs, and CI dm-flakey evidence.
+  - Results are the median and [min, max] of the runs. Percentiles are not averaged.
+  - A percentile past the histogram limit is reported as a lower bound, using the same rank as
+    bb_hist_quantile() (target = max(1, int(q * count)); over if target > count - overflow_count or val >= 2^32 ns).
+  - If only some runs went over, the row says so and keeps the percentiles that are still known.
+  - Measured log bytes, estimated log bytes and measured block bytes have separate columns.
+  - latency_kind is durable_commit, write_return_only or flush_return_only.
+  - status is completed, timeout_60s_saturated, skipped_budget_protection, ci_f6_run_50705863922.
+  - Byte columns ending in _total are sums across trials. lost_acked holds F6 losses; drops_total holds ring drops.
+  - --v1-evidence rebuilds the archived v1.0 CSV byte for byte. --labeled-csv writes the same rows with current labels.
+  - Each row says whether it ran on the Pi's card, in the Pi's RAM or on CI.
 """
 import argparse
 import csv
@@ -81,7 +81,7 @@ def parse_f6_ci_log(log_path):
 
 
 def reconstruct_e3_logical(case, trials):
-    """Best-effort lower-bound logical bytes from preserved E3 trial JSON."""
+    """Lower bound on log bytes, worked out from the saved E3 trials."""
     if case in ("F2", "F3", "F3b"):
         return 0
     if case == "F1":
@@ -118,12 +118,12 @@ def latency_kind_for(mode_id):
 
 
 def quantile_overflowed(value_ns, q, count=None, overflow_count=None):
-    """Determine whether a single run's quantile estimate is overflow-censored.
+    """Return True if one run's quantile is past the histogram limit.
 
     Follows include/latency_hist.h::bb_hist_quantile():
       - target = max(1, int(q * count))
-      - lands in overflow iff target > (count - overflow_count)
-      - also censored if value_ns >= BB_HIST_RANGE_LIMIT (2^32 ns), which handles
+      - lands in overflow if target > (count - overflow_count)
+      - also over if value_ns >= BB_HIST_RANGE_LIMIT (2^32 ns), which handles
         legacy JSONL sub-histograms (e.g., write_ret) where overflow_count was omitted.
     """
     if value_ns is None:
@@ -144,14 +144,14 @@ def classify_quantile_series(entries):
     Each entry is {"value_ns": int|None, "q": float, "count": int|None,
                    "overflow_count": int|None, "max_ns": int|None}.
 
-    Status values (machine-readable):
+    Status values:
       - ""                      : not applicable / no data
       - "in_range"              : all runs in histogram range [0, 2^32) ns
       - "overflow_censored"     : all runs overflowed; value_ms left empty (lower bound is 4294.967 ms)
       - "mixed_XofN_overflow"   : some runs in range and some overflowed.
-                                  If the true order-statistic median is strictly determined by
-                                  in-range values (e.g. 2/3 in-range, 1/3 >= 2^32 ns), return that
-                                  exact median; otherwise leave value_ms empty.
+                                  If the in-range values settle the median
+                                  (e.g. 2/3 in-range, 1/3 >= 2^32 ns), return it.
+                                  Otherwise leave value_ms empty.
     """
     present = [e for e in entries if e.get("value_ns") is not None]
     if not present:
@@ -577,7 +577,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
 
 
 def export_plot_data(raw_dir, f6_log=None, *, v1=False):
-    """Export a compact, sanitized, tracked JSON dataset for clean-checkout plotting."""
+    """Write the small dataset that the plots read, without private details."""
     raw_dir = Path(raw_dir)
     e1_raw = load_jsonl(raw_dir / "e1.jsonl")
     e1b_raw = load_jsonl(raw_dir / "e1b.jsonl")
@@ -691,6 +691,47 @@ FIELDS = [
 ]
 
 
+# Column names in new reports. FIELDS keeps the archived v1.0 layout for the evidence check.
+RENAMED = {
+    "logical_bytes_measured": "logical_bytes_measured_total",
+    "block_bytes_measured": "block_bytes_measured_total",
+}
+CURRENT_FIELDS = [RENAMED.get(name, name) for name in FIELDS]
+CURRENT_FIELDS.insert(CURRENT_FIELDS.index("drops_total") + 1, "lost_acked")
+
+CARD_WEAR = "skipped to limit card wear (5 GB block-write cap)"
+RELABELED_NOTES = (
+    ("skipped under approved 5.00 GB budget protection", CARD_WEAR),
+    ("intentionally skipped (approved budget protection after E1 fsync-batch1 timeout)",
+     f"{CARD_WEAR} after E1 fsync-batch1 timeout"),
+    ("Phase 4 commit", "commit"),
+)
+
+
+def current_schema(rows):
+    """Relabel rows for new reports. Every measured value is copied unchanged."""
+    out = []
+    for row in rows:
+        new = {RENAMED.get(key, key): value for key, value in row.items()}
+        if row.get("experiment") == "F6":
+            # F6 counts acknowledged records that were lost, not ring drops.
+            new["lost_acked"] = new.pop("drops_total", "")
+        if new.get("status") == "reused_ci_phase4":
+            new["status"] = "ci_f6_run_50705863922"
+        for old, text in RELABELED_NOTES:
+            new["notes"] = new.get("notes", "").replace(old, text)
+        out.append(new)
+    return out
+
+
+def csv_text(rows, fields):
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buffer.getvalue()
+
+
 def is_v1_dataset(data):
     """Only the published dataset can use the original run-specific captions."""
     canonical = json.dumps(data, sort_keys=True).encode()
@@ -744,12 +785,16 @@ def main():
     parser.add_argument("--out-csv", type=Path, default=Path("results/eval_summary.csv"))
     parser.add_argument("--out-plot-data", type=Path, help="optional path to write sanitized plot_data.json")
     parser.add_argument("--v1-evidence", action="store_true",
-                        help="restore historical annotations for the archived v1.0 campaign")
+                        help="rebuild the archived v1.0 reports and check them byte for byte")
+    parser.add_argument("--labeled-csv", type=Path,
+                        help="with --v1-evidence, also write the rows with current column names and labels")
     args = parser.parse_args()
+    if args.labeled_csv and not args.v1_evidence:
+        parser.error("--labeled-csv requires --v1-evidence")
     if not args.raw_dir.is_dir():
         parser.error(f"Raw input directory not found: {args.raw_dir}")
     try:
-        outputs = [args.out_csv] + ([args.out_plot_data] if args.out_plot_data else [])
+        outputs = [path for path in (args.out_csv, args.out_plot_data, args.labeled_csv) if path]
         validate_paths(args.raw_dir, args.f6_log, outputs)
         rows = build_rows(args.raw_dir, args.f6_log, v1=args.v1_evidence)
         if not rows:
@@ -763,17 +808,16 @@ def main():
     except (OSError, ValueError, KeyError) as exc:
         parser.error(f"Invalid benchmark input: {exc}")
 
-    buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=FIELDS, extrasaction="ignore", lineterminator="\n")
-    writer.writeheader()
-    writer.writerows(rows)
-    summary = buffer.getvalue()
+    labeled = csv_text(current_schema(rows), CURRENT_FIELDS)
+    summary = csv_text(rows, FIELDS) if args.v1_evidence else labeled
     # E3 and other CSV-only fields are absent from the plot dataset.
     if args.v1_evidence and hashlib.sha256(summary.encode()).hexdigest() != (
         "9ddb493c23f3ada27861fd68d4e3a68a624588a999343d564f503484f26d23cf"
     ):
         parser.error("inputs do not reproduce the v1.0 CSV summary")
     reports = [(args.out_csv, summary)]
+    if args.labeled_csv:
+        reports.append((args.labeled_csv, labeled))
     if args.out_plot_data:
         reports.append((args.out_plot_data, json.dumps(pdata, indent=2) + "\n"))
     try:

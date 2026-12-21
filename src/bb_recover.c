@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
         printf("{\"exit_code\":%d,\"valid_records\":%llu,\"unique_telemetry_records\":%llu,"
                "\"pad_records\":%llu,\"truncated_bytes\":%llu,\"zero_tail_bytes\":%llu,"
                "\"discarded_tail_bytes\":%llu,\"discarded_records\":%llu,\"discarded_segments\":%llu,"
-               "\"crc_errors\":%llu,\"zero_holes\":%llu,\"seq_gaps\":%llu,\"missing_events\":%llu,"
+               "\"valid_after_discard\":%llu,\"crc_errors\":%llu,\"zero_holes\":%llu,\"seq_gaps\":%llu,\"missing_events\":%llu,"
                "\"dup_seqs\":%llu,\"epochs\":%llu,\"first_seq\":%llu,\"last_seq\":%llu,"
                "\"last_seg_id\":%u,\"last_epoch\":%llu,\"recovery_time_ms\":%.3f}\n",
                s.exit_code,
@@ -82,6 +82,7 @@ int main(int argc, char **argv) {
                (unsigned long long)s.discarded_tail_bytes,
                (unsigned long long)s.discarded_records,
                (unsigned long long)s.discarded_segments,
+               (unsigned long long)s.valid_after_discard,
                (unsigned long long)s.crc_errors,
                (unsigned long long)s.zero_holes,
                (unsigned long long)s.seq_gaps,

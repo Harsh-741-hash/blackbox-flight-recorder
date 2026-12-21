@@ -10,6 +10,7 @@ build/
 # Runtime benchmark logs and raw CSVs (keep summary and sanitized plot dataset tracked)
 results/*
 !results/eval_summary.csv
+!results/eval_summary_v2.csv
 !results/plot_data.json
 
 # WAL segments and repair leftovers

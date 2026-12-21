@@ -135,7 +135,7 @@ static void test_epoch_handoff_and_prev_last_seq(const char *base) {
     for (int i = 0; i < 16; i++) make_rec(&batch[i], (uint64_t)(i + 1));
     assert_true(bb_wal_writer_append_batch(&w, batch, 16u, NULL, NULL) == 0, "append epoch 500");
 
-    /* Switch epoch — seals seg 1 (even in none mode!) and opens seg 2 with prev_last_seq=0 */
+    /* A new epoch seals seg 1 and opens seg 2 with prev_last_seq=0 */
     assert_true(bb_wal_writer_switch_epoch(&w, 600ULL, NULL) == 0, "switch epoch");
     assert_true(w.seg_id == 2u && w.prev_last_seq == 0ULL, "seg 2 prev_last_seq == 0");
     assert_true(w.seal_hist.count == 1u, "seal fdatasync ran even in none mode");
@@ -262,7 +262,7 @@ static void test_tails_zero_holes_crc_and_repair(const char *base) {
     assert_true(bb_recover_dir(dir, BB_RECOVER_STRICT, false, &s, NULL, 0u, NULL) == 0, "zh STRICT");
     assert_true(s.exit_code == BB_EXIT_CORRUPT && s.zero_holes == 1ULL, "STRICT zero_hole -> exit 3");
 
-    /* Crash-tolerant report-only does NOT modify file */
+    /* Without --repair the file must not change */
     assert_true(bb_recover_dir(dir, BB_RECOVER_CRASH_TOLERANT, false, &s, NULL, 0u, NULL) == 0, "zh CT report");
     assert_true(s.exit_code == BB_EXIT_WARN && s.valid_records == 2ULL &&
                 s.discarded_tail_bytes == 4 * 64 && s.discarded_records == 4ULL,
@@ -275,7 +275,7 @@ static void test_tails_zero_holes_crc_and_repair(const char *base) {
     assert_true(get_file_size(disc) == 4 * 64, ".wal.discarded has exact discarded bytes");
     assert_true(get_file_size(p1) == 64 + 2 * 64, "segment truncated to first bad offset");
 
-    /* Subsequent STRICT MUST pass (0 or 2, never 3) */
+    /* A strict scan must now pass (0 or 2, not 3) */
     assert_true(bb_recover_dir(dir, BB_RECOVER_STRICT, false, &s, NULL, 0u, NULL) == 0, "zh post STRICT");
     assert_true(s.exit_code == BB_EXIT_CLEAN && s.valid_records == 2ULL && s.crc_errors == 0ULL && s.zero_holes == 0ULL,
                 "post-repair STRICT exits 0");
@@ -316,6 +316,63 @@ static void test_tails_zero_holes_crc_and_repair(const char *base) {
     printf("PASS: torn tail, EOF zero run, zero_hole, CRC flip, .wal.discarded repair->STRICT, dup/gap\n");
 }
 
+static void test_discard_scan_fields(void) {
+    uint8_t clean[64 + 6 * 64];
+    uint8_t buf[sizeof(clean) + 19];
+    bb_seg_header_t hdr;
+    bb_record_t rec;
+    bb_scan_result_t r;
+
+    bb_make_seg_header(&hdr, 1u, 10ULL, 0ULL, NULL);
+    memcpy(clean, &hdr, 64);
+    for (int i = 0; i < 6; i++) {
+        make_rec(&rec, (uint64_t)(i + 1));
+        memcpy(clean + 64 + i * 64, &rec, 64);
+    }
+
+    const bb_recover_mode_t modes[2] = { BB_RECOVER_STRICT, BB_RECOVER_CRASH_TOLERANT };
+    for (int m = 0; m < 2; m++) {
+        bb_recover_scan_ex(clean, sizeof(clean), modes[m], true, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 0ULL, "clean segment: nothing to discard");
+
+        /* Slot 2 damaged, slots 3..5 still valid */
+        memcpy(buf, clean, sizeof(clean));
+        buf[64 + 2 * 64 + 30] ^= 0x01u;
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 3ULL, "flipped byte, 3 valid after");
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], false, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 0ULL, "sealed segment is never discarded");
+
+        memset(buf + 64 + 2 * 64, 0, 64);
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 3ULL, "zero hole, 3 valid after");
+
+        /* Slots 2 and 4 damaged: only 3 and 5 count */
+        memcpy(buf, clean, sizeof(clean));
+        buf[64 + 2 * 64 + 30] ^= 0x01u;
+        buf[64 + 4 * 64 + 30] ^= 0x01u;
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 2ULL, "second bad slot is not counted");
+
+        /* Last slot damaged, nothing after it */
+        memcpy(buf, clean, sizeof(clean));
+        buf[64 + 5 * 64 + 30] ^= 0x01u;
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 0ULL, "flipped byte, none valid after");
+
+        memset(buf + 64 + 5 * 64, 0, 64);
+        bb_recover_scan_ex(buf, sizeof(clean), modes[m], true, &r);
+        assert_true(!r.first_bad_nonzero && r.valid_after_discard == 0ULL, "zero tail, none valid after");
+
+        /* Torn append: a partial slot at EOF */
+        memcpy(buf, clean, sizeof(clean));
+        memset(buf + sizeof(clean), 0xAB, 19);
+        bb_recover_scan_ex(buf, sizeof(buf), modes[m], true, &r);
+        assert_true(r.first_bad_nonzero && r.valid_after_discard == 0ULL, "torn tail, none valid after");
+    }
+    printf("PASS: discard scan fields (zero hole vs flipped byte, with and without valid records after)\n");
+}
+
 static void test_odirect_and_pad(const char *base) {
     char dir[256];
     fresh_dir(dir, sizeof(dir), base, "odirect");
@@ -349,7 +406,7 @@ static void test_odirect_and_pad(const char *base) {
     size_t ack = 999u;
     for (int i = 0; i < 10; i++) make_rec(&batch[i], (uint64_t)(i + 1));
     assert_true(bb_wal_writer_append_batch(&w, batch, 10u, &ack, NULL) == 0, "odirect append 10");
-    /* CRITICAL: staged-only records MUST NOT be acknowledged! */
+    /* Staged records are not on disk yet, so they must stay unacknowledged */
     assert_true(ack == 0u && w.staged_count == 10u && w.committed_records == 0ULL,
                 "odirect staged records NOT acked before flush+sync");
 
@@ -398,7 +455,7 @@ static void test_odirect_partial_block_kill_replay(const char *base) {
     }
     bb_ring_mark_done(ring);
 
-    /* Writer #1 stages 12 records into O_DIRECT block 0, does NOT advance tail, then "dies". */
+    /* Writer #1 stages 12 records in block 0, leaves tail alone, then "dies". */
     bb_wal_writer_cfg_t cfg = {
         .dir = dir,
         .max_seg_bytes = 65536u,
@@ -427,7 +484,7 @@ static void test_odirect_partial_block_kill_replay(const char *base) {
     assert_true(ack == 0u && w1.staged_count == 12u, "tail NOT advanced for staged-only block");
     bb_ring_commit_tail(ring, ack);
     assert_true(bb_ring_size_approx(ring) == 12ULL, "all 12 still in SHM ring after stage");
-    /* Simulate abrupt writer crash: destroy w1 without flushing/sealing! */
+    /* Destroy w1 without a flush or seal, as a crash would */
     bb_wal_writer_destroy(&w1);
 
     /* Remove the empty 0-byte seg 1 left behind (same as bb_writer startup contract) */
@@ -437,7 +494,7 @@ static void test_odirect_partial_block_kill_replay(const char *base) {
     unlink(p1);
     assert_true(bb_fsync_dir(dir) == 0, "fsync dir");
 
-    /* Writer #2 restarts on same ring and replays all 12 records durably! */
+    /* Writer #2 attaches to the same ring and replays all 12 records */
     cfg.start_seg_id = 2u;
     bb_wal_writer_t w2;
     assert_true(bb_wal_writer_init(&w2, &cfg) == 0, "w2 init");
@@ -486,6 +543,7 @@ int main(int argc, char **argv) {
     test_epoch_handoff_and_prev_last_seq(ram_base);
     test_empty_partial_header_and_sealed_bad_header(ram_base);
     test_tails_zero_holes_crc_and_repair(ram_base);
+    test_discard_scan_fields();
     test_odirect_and_pad(odirect_base);
     test_odirect_partial_block_kill_replay(odirect_base);
     return 0;

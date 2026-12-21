@@ -16,7 +16,7 @@ At a target of 50,000 events/s, 100 ms batching kept up. Direct I/O managed abou
 
 ## Why pad a partial direct I/O block?
 
-Reopening a partially filled block would put previously synchronized records at risk during the next write. Padding lets the writer move forward after every flush.
+Rewriting a partly filled block would put records that are already synced at risk. Padding lets the writer move forward after every flush.
 
 ## What happens if recovery finds a hole?
 
@@ -40,7 +40,9 @@ Consider a kill just after a successful sync. If the tail has yet to advance, th
 
 ## What does the fuzzer check?
 
-The libFuzzer harness runs the segment scanner twice, compares counters, checks that record counts fit the input, and checks strict acceptance against a separate bitwise CRC implementation. ASan and UBSan run alongside it. [One CI run](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/runs/50771562235) completed 5,801,564 executions in 61 seconds. Directory repair gets separate tests.
+libFuzzer runs the single-segment scanner under ASan/UBSan in CI; coverage saturates within seconds. Directory-level recovery is covered by integration tests and simfs.
+
+Each input is scanned twice and the counters must match. The record counts must fit the input size. When strict mode accepts a segment, a separate bitwise CRC has to agree.
 
 ## Why run a simulator as well as Linux fault tests?
 

@@ -9,12 +9,12 @@
  *   bytes 1..N: concatenated raw segment data (split into 1..4 segments)
  *
  * Invariants checked on every segment:
- *   1. Completes without crashing.
- *   2. No out-of-bounds memory access (enforced with ASan/UBSan).
+ *   1. The scan finishes without crashing.
+ *   2. It never reads out of bounds (ASan and UBSan check this).
  *   3. valid_records + pad_records + discarded_records <= seg_len / 64.
- *   4. Counters are deterministic across repeated calls with identical input.
- *   5. In effective STRICT mode (mode == STRICT or non-final segment), exit_code == 0
- *      is never returned if any header or record fails independent reference CRC-32C.
+ *   4. The same input gives the same counters every time.
+ *   5. A strict scan (STRICT mode, or any segment before the last) returns 0 only if
+ *      the reference CRC-32C accepts every header and record.
  */
 
 #include "recover_core.h"
@@ -28,7 +28,7 @@
 
 #define REF_CRC32C_POLY_REFLECTED 0x82F63B78u
 
-/* Deliberately independent bitwise CRC-32C reference (does not use src/crc32c.c). */
+/* A second CRC-32C, so a bug in src/crc32c.c cannot hide itself. */
 static uint32_t ref_crc32c(const uint8_t *data, size_t len) {
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; i++) {
