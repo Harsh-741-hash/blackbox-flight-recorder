@@ -389,6 +389,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t cur_epoch = ring->ring_epoch;
+    uint64_t cur_instance = bb_ring_instance(ring);
     uint64_t initial_prev_seq = (prev_epoch != 0ULL && cur_epoch == prev_epoch) ? prev_last_seq : 0ULL;
 
     bb_wal_writer_cfg_t cfg = {
@@ -491,14 +492,14 @@ int main(int argc, char **argv) {
             break;
         }
 
-        /* Always re-check shm_name for a replacement producer (new ring_epoch)
+        /* Always re-check shm_name for a replacement producer (new epoch or instance)
          * both periodically AND immediately before exiting on producer_done. */
         bool force_epoch_check = bb_ring_is_done(ring);
         if (force_epoch_check || (now - last_epoch_poll_ns) >= 100000000ULL) {
             last_epoch_poll_ns = now;
             bb_shm_ring_t *probe = bb_ring_open(shm_name);
             if (probe != NULL) {
-                if (bb_ring_epoch_changed(probe, cur_epoch)) {
+                if (bb_ring_replaced(probe, cur_epoch, cur_instance)) {
                     /* 1. Drain old ring until head == tail or producer_done (bounded 250 ms). */
                     uint64_t drain_deadline = mono_ns() + 250000000ULL;
                     while (mono_ns() < drain_deadline) {
@@ -540,9 +541,20 @@ int main(int argc, char **argv) {
                     if (seal_ack > 0u) {
                         bb_ring_commit_tail(ring, seal_ack);
                     }
-                    /* 3. Swap mapping and switch epoch (next append opens seg_id+1 with prev_last_seq=0). */
-                    cur_epoch = probe->ring_epoch;
-                    if (bb_wal_writer_open_next_seg(&writer, cur_epoch, 0ULL) != 0) {
+                    /* 3. Swap mapping. A new epoch restarts the sequence. The same epoch
+                     *    continues it, so carry the last sequence for gap detection. */
+                    uint64_t next_epoch = probe->ring_epoch;
+                    uint64_t next_instance = bb_ring_instance(probe);
+                    uint64_t carry_seq = 0ULL;
+                    if (next_epoch == cur_epoch) {
+                        carry_seq = (writer.last_seq != 0ULL) ? writer.last_seq : writer.prev_last_seq;
+                    }
+                    fprintf(stderr, "bb_writer: switching ring: epoch %llu -> %llu, instance %016llx -> %016llx\n",
+                            (unsigned long long)cur_epoch, (unsigned long long)next_epoch,
+                            (unsigned long long)cur_instance, (unsigned long long)next_instance);
+                    cur_epoch = next_epoch;
+                    cur_instance = next_instance;
+                    if (bb_wal_writer_open_next_seg(&writer, cur_epoch, carry_seq) != 0) {
                         fprintf(stderr, "bb_writer: epoch rotate failed: %s\n", strerror(errno));
                         bb_ring_close(probe, NULL);
                         rc = 1;

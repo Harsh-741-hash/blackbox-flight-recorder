@@ -457,3 +457,29 @@ def test_zero_hole_still_repairs_at_startup(ring):
         root = Path(directory)
         damaged = damaged_final_segment(launch, root, "zero hole")
         check_repaired(root, *damaged, restart_writer(launch, root))
+
+
+@pytest.mark.parametrize("mode", ["fdatasync-batch", "odirect"])
+def test_same_epoch_producer_restart(ring, mode):
+    path, launch = ring
+    with TemporaryDirectory(dir=os.getenv("BB_EXT4_DIR") if mode == "odirect" else "/dev/shm") as directory:
+        writer = launch("writer", "--dir", directory, "--mode", mode, "--exit-on-idle", "3000")
+        first = launch("producer", "--epoch", "7", "--continuous", "--rate", "1000")
+        time.sleep(1)
+        first.kill()
+        assert first.wait(timeout=5) == -signal.SIGKILL
+        a = counters(path)[0]
+        assert 0 < a < 2000
+        second = finish(launch("producer", "--epoch", "7", "--continue-seq", "2000",
+                               "--count", "500", "--rate", "1000"))
+        assert second["enqueued"] == 500 and second["dropped"] == 0
+        out, err = writer.communicate(timeout=10)
+        assert writer.returncode == 0, err
+        assert json.loads(out)["committed"] == a + 500
+        assert len(err.splitlines()) == 1 and "switching ring: epoch 7 -> 7, instance " in err
+        result = sp.run([BIN / "bb_recover", "--dir", directory, "--strict"],
+                        capture_output=True, timeout=5)
+        r = json.loads(result.stdout)
+        assert result.returncode == 2 and r["epochs"] == 1
+        assert r["unique_telemetry_records"] == a + 500 and r["dup_seqs"] == 0
+        assert r["seq_gaps"] == 1 and r["missing_events"] == 2000 - a

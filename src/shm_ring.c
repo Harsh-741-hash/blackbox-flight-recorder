@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -17,6 +18,17 @@ static uint64_t realtime_ns_nonzero(void) {
     return (ns == 0ULL) ? 1ULL : ns;
 }
 
+static uint64_t new_instance_id(void) {
+    uint64_t id = 0ULL;
+    /* GRND_NONBLOCK: a producer started early in boot must not wait for entropy. */
+    if (getrandom(&id, sizeof(id), GRND_NONBLOCK) != (ssize_t)sizeof(id)) {
+        struct timespec ts = { 0 };
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        id = ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec) ^ (uint64_t)getpid();
+    }
+    return (id == 0ULL) ? 1ULL : id;
+}
+
 void bb_ring_init_local(bb_shm_ring_t *ring, uint64_t epoch) {
     /* Zero everything while magic is still 0 (not yet published). */
     memset(ring, 0, sizeof(*ring));
@@ -26,6 +38,7 @@ void bb_ring_init_local(bb_shm_ring_t *ring, uint64_t epoch) {
     ring->ring_epoch = (epoch != 0ULL) ? epoch : realtime_ns_nonzero();
     atomic_init(&ring->producer_done, 0u);
     atomic_init(&ring->stop_requested, 0u);
+    atomic_init(&ring->instance_id, new_instance_id());
     atomic_init(&ring->head, 0ULL);
     atomic_init(&ring->tail, 0ULL);
     atomic_init(&ring->dropped, 0ULL);

@@ -11,7 +11,7 @@ _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "64-bit atomics must be always lock-
 _Static_assert(sizeof(unsigned long long) == 8, "unsigned long long must be 64 bits");
 
 #define BB_RING_MAGIC        0x424253484D303031ULL
-#define BB_RING_VERSION      1u
+#define BB_RING_VERSION      2u
 #define BB_RING_DEFAULT_NAME "/bb_ring"
 #define BB_RING_CAPACITY     65536u /* 65,536 * 64 B = 4 MiB */
 #define BB_RING_MASK         (BB_RING_CAPACITY - 1u)
@@ -24,6 +24,7 @@ typedef struct {
     _Atomic uint32_t producer_done;                   /* 20..23 1 when producer stops cleanly */
     uint64_t ring_epoch;                              /* 24..31 session ID (inequality check only) */
     _Atomic uint32_t stop_requested;                  /* 32..35 previously padding; writer -> producer */
+    _Atomic uint64_t instance_id;                     /* 40..47 random per ring creation, nonzero */
     _Alignas(64) _Atomic uint64_t head;               /* 64     written by producer only */
     _Alignas(64) _Atomic uint64_t tail;               /* 128    written by consumer only */
     _Alignas(64) _Atomic uint64_t dropped;            /* 192    incremented when ring is full */
@@ -37,6 +38,7 @@ _Static_assert(offsetof(bb_shm_ring_t, record_size) == 16, "ring record_size off
 _Static_assert(offsetof(bb_shm_ring_t, producer_done) == 20, "ring producer_done offset");
 _Static_assert(offsetof(bb_shm_ring_t, ring_epoch) == 24, "ring ring_epoch offset");
 _Static_assert(offsetof(bb_shm_ring_t, stop_requested) == 32, "stop request offset");
+_Static_assert(offsetof(bb_shm_ring_t, instance_id) == 40, "ring instance_id offset");
 _Static_assert(offsetof(bb_shm_ring_t, head) == 64, "ring head cache-line offset");
 _Static_assert(offsetof(bb_shm_ring_t, tail) == 128, "ring tail cache-line offset");
 _Static_assert(offsetof(bb_shm_ring_t, dropped) == 192, "ring dropped cache-line offset");
@@ -85,6 +87,15 @@ bool bb_ring_pop(bb_shm_ring_t *ring, bb_record_t *out);
 /* Session epoch inequality check only (CLOCK_REALTIME can step without an RTC). */
 static inline bool bb_ring_epoch_changed(const bb_shm_ring_t *ring, uint64_t current_epoch) {
     return ring->ring_epoch != current_epoch;
+}
+
+static inline uint64_t bb_ring_instance(const bb_shm_ring_t *ring) {
+    return atomic_load_explicit(&ring->instance_id, memory_order_relaxed);
+}
+
+/* A producer restarted with the same epoch still creates a new ring instance. */
+static inline bool bb_ring_replaced(const bb_shm_ring_t *ring, uint64_t epoch, uint64_t instance) {
+    return bb_ring_epoch_changed(ring, epoch) || bb_ring_instance(ring) != instance;
 }
 
 /* The request applies only to this mapping. Only the producer publishes done. */

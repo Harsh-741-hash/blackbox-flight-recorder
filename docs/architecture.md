@@ -31,12 +31,13 @@ The ring is mapped with `shm_open()` + `ftruncate()` + `mmap(MAP_SHARED)`. Produ
 | Offset | Size | Field | Writer | Ordering |
 |---:|---:|---|---|---|
 | `0` | `8` | `magic` (`0x424253484D303031`) | Producer (stored **last** on init) | `release` store / `acquire` load |
-| `8` | `4` | `version` (`1`) | Producer (init) | Ordered by `magic` |
+| `8` | `4` | `version` (`2`) | Producer (init) | Ordered by `magic` |
 | `12` | `4` | `capacity` (`65536`) | Producer (init) | Ordered by `magic` |
 | `16` | `4` | `record_size` (`64`) | Producer (init) | Ordered by `magic` |
 | `20` | `4` | `producer_done` | Producer | `release` store / `acquire` load |
 | `24` | `8` | `ring_epoch` | Producer (init) | Ordered by `magic` |
 | `32` | `4` | `stop_requested` | Writer | `release` store / `acquire` load |
+| `40` | `8` | `instance_id` | Producer (init, random per ring) | Ordered by `magic` |
 | `64` | `8` | `head` | Producer only | `release` store / `acquire` load |
 | `128` | `8` | `tail` | Consumer only | `release` store / `acquire` load |
 | `192` | `8` | `dropped` | Producer only | `relaxed` |
@@ -58,7 +59,7 @@ A slot can be free for reuse while its record still waits for a storage sync. Fo
 8. **Durable acknowledgement recorded:** `committed_records` advances, `commit_hist` records latency, and (if `--oracle` is set) `synced_seq=<N>` is appended to the sidecar file.
 9. **Recovered:** `bb_recover` reads the WAL segment after restart/fault and validates header, magic, event type, and CRC-32C.
 
-Recovery checks the first telemetry sequence of every epoch. With `prev_last_seq = 0` it expects sequence 1. If retention removed an earlier segment, the surviving header supplies the baseline. Use `--continue-seq` with the same epoch and its existing history. A nonzero starting offset with no history is indistinguishable from a missing prefix.
+Recovery checks the first telemetry sequence of every epoch. With `prev_last_seq = 0` it expects sequence 1. If retention removed an earlier segment, the surviving header supplies the baseline. Use `--continue-seq` with the same epoch and its existing history. The writer can stay up during such a restart. It sees the new ring's instance ID, drains the old ring and carries the last sequence forward. A nonzero starting offset with no history is indistinguishable from a missing prefix.
 
 ### Per-Mode Acknowledgement & Durability Matrix
 
@@ -90,11 +91,11 @@ sequenceDiagram
     W->>WAL: Drain remaining, fdatasync(seg_1), close
     Note over SHM: New producer restarts
     P1->>SHM: shm_unlink + O_CREAT|O_EXCL (epoch=E2)
-    W->>SHM: Detect ring_epoch != E1 (inequality only)
+    W->>SHM: Detect new epoch or instance_id
     W->>WAL: O_CREAT|O_EXCL bb_seg_000002.wal, fsync(dir_fd)
 ```
 
-- Epochs are compared strictly for **inequality** (`ring_epoch != current_epoch`), because `CLOCK_REALTIME` can step on hardware without a battery-backed RTC.
+- Epochs are compared strictly for **inequality** (`ring_epoch != current_epoch`), because `CLOCK_REALTIME` can step on hardware without a battery-backed RTC. A changed `instance_id` also means a new ring, even if the epoch is the same.
 - Segments are ordered strictly by monotonic `segment_id` (`1, 2, 3, ...`), never by wall-clock timestamps.
 - `prev_last_seq` carries forward the last non-`PAD` sequence number only within the same epoch; across an epoch change it resets to `0`.
 
