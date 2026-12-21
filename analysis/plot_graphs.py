@@ -4,13 +4,12 @@
 Default mode (works from a completely clean checkout with no private raw logs):
     python3 analysis/plot_graphs.py
 
-Advanced mode (regenerate from immutable raw JSONL + saved Phase 4 F6 CI log):
+Advanced mode (regenerate from immutable raw JSONL + saved F6 CI log):
     python3 analysis/plot_graphs.py --raw-dir results/phase5_raw --f6-log /path/to/f6_trials.log
 
 Visual integrity:
-  - Histogram-overflow-censored p99 bars are drawn up to the 2^32 ns (4,294.967 ms)
-    histogram ceiling with hatching and upward censoring arrows ('>=4,295 ms').
-    They are NEVER drawn as exact max_ns fallback percentiles.
+  - Hatched bars mark lower bounds when overflow prevents an exact median.
+  - Mixed runs with a known median omit the unknown upper range.
   - Clearly distinguishes durable_commit vs write_return_only (none) vs flush_return_only (naive).
 """
 import argparse
@@ -23,7 +22,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from analyze_results import HIST_RANGE_LIMIT_MS, export_plot_data, is_v1_dataset
+from analyze_results import (HIST_RANGE_LIMIT_MS, censored_median, export_plot_data,
+                             has_plot_data, is_v1_dataset)
 
 COLORS = {
     "none": "#6c757d",
@@ -60,14 +60,21 @@ def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS, *, v1=False):
             lat_hi.append(0.0)
             lat_censored.append(True)
             max_vals = [r["max_ms"] for r in sub if r.get("max_ms") is not None]
-            lat_max_notes.append(f"≥4,295 ms\n(max {max(max_vals):,.0f})" if max_vals else "≥4,295 ms")
-        elif n_ovf > 0:
-            # Mixed censoring: plot lower-bound ceiling marker honestly
-            lat_heights.append(limit_ms)
+            label = "≥4,295 ms" if v1 else f"≥{np.floor(limit_ms * 1000) / 1000:,.3f} ms"
+            lat_max_notes.append(f"{label}\n(max {max(max_vals):,.0f})" if max_vals else label)
+        elif n_ovf:
+            measured = [r["p99_ms"] for r in sub if not r.get("p99_overflow")]
+            median = censored_median(measured, n_ovf)
+            # With an even split the lower bound can be below the ceiling.
+            lower = statistics.median(measured + [limit_ms] * n_ovf)
+            lat_heights.append(lower if median is None else median)
             lat_lo.append(0.0)
             lat_hi.append(0.0)
-            lat_censored.append(True)
-            lat_max_notes.append(f"≥4,295 ms\n({n_ovf}/{len(sub)} ovf)")
+            lat_censored.append(median is None)
+            note = f"{n_ovf}/{len(sub)} overflow"
+            if median is None:
+                note = f"≥{np.floor(lower * 1000) / 1000:,.3f} ms\n{note}"
+            lat_max_notes.append(note)
         else:
             lats = [r["p99_ms"] for r in sub]
             lat_med = statistics.median(lats)
@@ -108,6 +115,10 @@ def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS, *, v1=False):
                 ha="center", va="bottom", fontsize=7.5, fontweight="bold",
                 arrowprops=dict(arrowstyle="->", color="black", lw=1.0),
             )
+        elif note:
+            # The median is known but the upper end of the range is not.
+            ax2.bar(x[i], h, color=bar_colors[i], edgecolor="black", linewidth=0.6)
+            ax2.text(x[i], h * 1.12, note, ha="center", va="bottom", fontsize=7.5)
         else:
             ax2.bar(
                 x[i], h, yerr=[[lat_lo[i]], [lat_hi[i]]], color=bar_colors[i],
@@ -120,7 +131,8 @@ def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS, *, v1=False):
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=20, ha="right", fontsize=8.5)
     ax2.set_ylabel("Per-Run p99 Latency (ms, log scale)")
-    ax2.set_title("E1: p99 Latency (hatched = overflow-censored ≥2³² ns)")
+    ax2.set_title("E1: p99 Latency (hatched = overflow-censored ≥2³² ns)"
+                  if v1 else "E1: Median p99 latency (hatched bars show lower bounds)")
     ax2.legend(fontsize=8.0, loc="upper left")
     ax2.grid(axis="y", which="both", linestyle="--", alpha=0.4)
 
@@ -253,12 +265,19 @@ def main():
         help="sanitized public plot dataset (default: results/plot_data.json)",
     )
     parser.add_argument("--raw-dir", type=Path, help="optional private raw JSONL dir (overrides --plot-data)")
-    parser.add_argument("--f6-log", type=Path, help="optional saved Phase 4 f6_trials.log (used with --raw-dir)")
+    parser.add_argument("--f6-log", type=Path, help="optional saved f6_trials.log (used with --raw-dir)")
     parser.add_argument("--out-dir", type=Path, default=Path("analysis/figures"))
     args = parser.parse_args()
 
+    if args.f6_log and not args.raw_dir:
+        parser.error("--f6-log requires --raw-dir")
     if args.raw_dir:
-        pdata = export_plot_data(args.raw_dir, args.f6_log)
+        if not args.raw_dir.is_dir():
+            parser.error(f"Raw input directory not found: {args.raw_dir}")
+        try:
+            pdata = export_plot_data(args.raw_dir, args.f6_log)
+        except (OSError, ValueError, KeyError) as exc:
+            parser.error(f"Invalid benchmark input: {exc}")
     else:
         if not args.plot_data.is_file():
             raise SystemExit(
@@ -267,6 +286,8 @@ def main():
             )
         pdata = json.loads(args.plot_data.read_text(encoding="utf-8"))
 
+    if not has_plot_data(pdata):
+        parser.error("No plottable measurements found")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     v1 = is_v1_dataset(pdata)
     limit_ms = pdata.get("hist_range_limit_ms", HIST_RANGE_LIMIT_MS)

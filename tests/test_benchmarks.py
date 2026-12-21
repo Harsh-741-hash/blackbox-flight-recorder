@@ -584,6 +584,7 @@ def test_f6_plot_does_not_invent_zero_loss(tmp_path, monkeypatch):
 def test_archive_rejects_changed_csv_before_writing(tmp_path, monkeypatch):
     data = json.loads((ROOT / "results/plot_data.json").read_text())
     monkeypatch.setattr(ar, "export_plot_data", lambda *a, **kw: data)
+    monkeypatch.setattr(ar, "build_rows", lambda *a, **kw: [{"experiment": "changed"}])
     output = tmp_path / "summary.csv"
     output.write_text("original")
     monkeypatch.setattr(sys, "argv", ["analyze_results", "--raw-dir", str(tmp_path),
@@ -607,3 +608,90 @@ def test_custom_ramp_keeps_legend(tmp_path, monkeypatch):
     assert "custom" in [label.get_text() for label in ax.get_legend().get_texts()]
     assert "Pi 5" not in ax.get_title()
     pg.plt.close(fig)
+
+
+@pytest.mark.parametrize("payload", [
+    '{"case":"F6","mode":"none"}',
+    'job\t{"mode": "none", "case" : "F6"}',
+])
+def test_f6_log_json_layout(tmp_path, payload):
+    log = tmp_path / "ci.log"
+    log.write_text('noise\n{"case":"F5"}\n' + payload + '\n')
+    assert ar.parse_f6_ci_log(log) == [{"case": "F6", "mode": "none"}]
+
+
+@pytest.mark.parametrize("tool", ["analyze_results", "plot_graphs"])
+@pytest.mark.parametrize("problem", ["missing", "empty", "missing-log", "empty-log", "broken-log"])
+def test_invalid_input_preserves_outputs(tmp_path, monkeypatch, tool, problem):
+    if tool == "plot_graphs":
+        pytest.importorskip("matplotlib")
+        import plot_graphs as app
+    else:
+        app = ar
+    raw = tmp_path / "raw"
+    if problem != "missing":
+        raw.mkdir()
+    csv = tmp_path / "results.csv"
+    csv.write_text("keep")
+    figures = tmp_path / "figures"
+    args = [tool, "--raw-dir", str(raw)]
+    args += ["--out-dir", str(figures)] if tool == "plot_graphs" else ["--out-csv", str(csv)]
+    if problem.endswith("-log"):
+        log = tmp_path / "ci.log"
+        if problem != "missing-log":
+            log.write_text('{"case":"F6",' if problem == "broken-log" else "noise")
+        args += ["--f6-log", str(log)]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as exc:
+        app.main()
+    assert exc.value.code == 2
+    assert csv.read_text() == "keep"
+    assert not figures.exists()
+
+
+@pytest.mark.parametrize("values,expected,hatched", [
+    ([10, 20, None], 20, False),
+    ([10, 20, 30, None], 25, False),
+    ([10, None], (10 + ar.HIST_RANGE_LIMIT_MS) / 2, True),
+    ([10, None, None], ar.HIST_RANGE_LIMIT_MS, True),
+])
+def test_mixed_p99_plot(tmp_path, monkeypatch, values, expected, hatched):
+    pytest.importorskip("matplotlib")
+    import plot_graphs as pg
+    rows = [dict(mode_id="batch", committed_evps=100, p99_ms=v, p99_overflow=v is None)
+            for v in values]
+    figures = []
+    with monkeypatch.context() as patch:
+        patch.setattr(pg.plt, "close", lambda fig: figures.append(fig))
+        pg.plot_e1(rows, tmp_path)
+    fig = figures[-1]
+    bar = fig.axes[1].patches[0]
+    assert bar.get_height() == pytest.approx(expected)
+    assert bool(bar.get_hatch()) == hatched
+    pg.plt.close(fig)
+
+
+def test_empty_plot_dataset_preserves_output(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    import plot_graphs as pg
+    data = tmp_path / "empty.json"
+    data.write_text("{}")
+    out = tmp_path / "plots"
+    monkeypatch.setattr(sys, "argv", ["plot", "--plot-data", str(data), "--out-dir", str(out)])
+    with pytest.raises(SystemExit) as exc:
+        pg.main()
+    assert exc.value.code == 2
+    assert not out.exists()
+
+
+def test_partial_f6_report_is_usable(tmp_path, monkeypatch):
+    log = tmp_path / "ci.log"
+    log.write_text('2026-12-21 {"bad_records":0,"duplicates":0,"oracle":8,'
+                   '"lost_pre_drop":2,"mode":"none","case":"F6"}')
+    data = tmp_path / "plot.json"
+    monkeypatch.setattr(sys, "argv", ["analyze", "--raw-dir", str(tmp_path), "--f6-log", str(log),
+                                     "--out-csv", str(tmp_path / "results.csv"),
+                                     "--out-plot-data", str(data)])
+    ar.main()
+    trials = json.loads(data.read_text())["f6"]
+    assert len(trials) == 1 and trials[0]["lost_pre_drop_sum"] == 2

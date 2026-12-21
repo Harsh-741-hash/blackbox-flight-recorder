@@ -1,6 +1,6 @@
 # Architecture
 
-Navigation: [README](../README.md) · [Design Decisions](design-decisions.md) · [WAL Format](format.md) · [Interview Q&A](interview.md) · [Benchmark CSV](../results/eval_summary.csv)
+Navigation: [README](../README.md) · [Design Decisions](design-decisions.md) · [WAL Format](format.md) · [Technical FAQ](technical-faq.md) · [Benchmark CSV](../results/eval_summary.csv)
 
 This document describes the runtime architecture, process boundaries, memory ordering, durability policies, exact segment-rotation sequence, SHM acknowledgement semantics, and crash-recovery lifecycle of **blackbox-flight-recorder**.
 
@@ -46,7 +46,7 @@ Compile-time `_Static_assert`s enforce `ATOMIC_LLONG_LOCK_FREE == 2`, `_Alignof(
 
 ## From capture to recovery
 
-An event passes through distinct states that must not be conflated:
+A slot can be free for reuse while its record still waits for a storage sync. Follow one event from the producer to the recovery scan.
 
 1. **Offered:** Producer generates a record with monotonic `seq` and attempts to enqueue it.
 2. **Enqueued:** `bb_ring_push()` writes `slots[head & mask]` and release-stores `head + 1`. (If full, `dropped` increments and the event is lost permanently.)

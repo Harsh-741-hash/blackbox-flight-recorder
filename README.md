@@ -32,7 +32,7 @@ The writer advances `tail` when the producer can reuse a slot. [When that happen
 | `none` | None on append; `fdatasync()` on seal only | After `write()` | Control (write-return only, not durable on power loss) |
 | `fdatasync-batch` | Periodic `fdatasync()` every `--sync-ms` | After `write()` and any sync due on this append succeeds | Balanced durability/throughput |
 | `fsync-every` | **`fdatasync()` after every batch** *(not `fsync()`)* | After `write()` + `fdatasync()` | Per-batch data sync (high ext4 write amp) |
-| `odirect` | `4096 B` aligned `O_DIRECT` + `PAD` + `fdatasync()` | **Only after** `write()` + `fdatasync()` | Bypasses page cache; strictly append-only |
+| `odirect` | 4096 B aligned `O_DIRECT` + `PAD` + `fdatasync()` | **Only after** `write()` + `fdatasync()` | Bypasses page cache; strictly append-only |
 | `naive` *(baseline)* | `fwrite()` + `fflush()` only | After `fwrite()` + `fflush()` | Buffered I/O baseline |
 
 *SHM `tail` advancement, `fdatasync()` completion, durable acknowledgement, and recovery are distinct stages. `O_DIRECT` alone does not guarantee persistence across power loss, and at-least-once replay is not exactly-once delivery. CRC-32C detects accidental corruption; it does not defend against deliberate adversarial modification.*
@@ -116,11 +116,13 @@ bash scripts/demo.sh
 
 ## Measured Results
 
-All numbers are traceable to [results/eval_summary.csv](results/eval_summary.csv), sanitized [results/plot_data.json](results/plot_data.json), and verified CI logs.
+These tables describe the original benchmark campaign. The [summary CSV](results/eval_summary.csv) and [plot data](results/plot_data.json) stay fixed so you can reproduce the figures. [Later CI runs](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml) repeat the fault tests on fresh runners. Their loss counts can vary.
+
+The highest estimated write amplification came from the slowest E1 workload. Syncing after every record timed out at 5,000 events/s. In 60 seconds the block device reported about 306 MB written for an estimated 1.2 MB of log data. The remaining single-record trials were skipped to conserve the card’s write budget.
 
 ### E1 — Durability vs. Throughput, Latency & Write Amplification
 
-*The Pi 5 received a target of 50,000 events/s for each completed mode on microSD (ext4). Rates are medians across three runs and drops are totals. The single-record sync trial targeted 5,000 events/s and timed out. Histogram ceiling is `2^32 ns` (`4,294.967 ms`). Overflow-censored percentiles are reported as `≥4,294.967 ms` (never as exact `max_ns` fallbacks). `none` reports write-return only; `naive` reports `fflush()`-return only.*
+The completed modes ran at a target of 50,000 events/s. Rates are medians across three runs. Drops are totals. The histogram stops at 4,294.967 ms, so ≥ marks a lower bound. For `none` and `naive` the latency ends when the write or flush returns, before durability is guaranteed.
 
 | Mode | Latency Kind | Committed (ev/s) | Drops | p50 / p99 / p99.9 (ms) | Max (ms) | Block Amp |
 |---|---|---:|---:|---|---:|---:|
@@ -132,7 +134,7 @@ All numbers are traceable to [results/eval_summary.csv](results/eval_summary.csv
 | `odirect-10ms` | durable commit | 15,075.3 | 850,787 | 4,160.750 *(2/3 in-range)* / ≥4,294.967 / ≥4,294.967 | 4,678.368 | 7.988× |
 | `naive` *(baseline)* | `fflush()`-return | 49,997.8 | 0 | 0.557 / 1.016 / 1.114 | 1.125 | 1.003× |
 
-*Overflow counts in E1: `fsync-batch64` = `365,296` samples (3/3 runs); `odirect-10ms` = `228,858` samples (3/3 runs); all other modes = `0`. Seal `fdatasync` median spike: `none` `378.958 ms`, `fdatasync-100ms` `8.232 ms`, `fdatasync-10ms` `4.770 ms`, `fsync-batch64`/`odirect-10ms` `0.002 ms`.*
+*Overflow counts in E1: `fsync-batch64` = 365,296 samples (3/3 runs); `odirect-10ms` = 228,858 samples (3/3 runs); all other modes = 0. Seal `fdatasync` median spike: `none` 378.958 ms, `fdatasync-100ms` 8.232 ms, `fdatasync-10ms` 4.770 ms, `fsync-batch64`/`odirect-10ms` 0.002 ms.*
 
 ![E1 throughput and latency comparison](analysis/figures/e1_throughput_latency.png)
 
@@ -165,24 +167,25 @@ All numbers are traceable to [results/eval_summary.csv](results/eval_summary.csv
 
 | Test | Environment | Trials | Result |
 |---|---|---:|---|
-| `F1` `SIGKILL` crash | Pi 5 microSD (`ext4`) | 100 | Passed (`569.892 s`) |
-| `F2` Synthetic torn tail | Pi 5 `tmpfs` | 50 | Passed (`1.517 s`) |
-| `F3` Record flips & `zero_hole` | Pi 5 `tmpfs` | 50 | Passed (`0.901 s`) |
-| `F3b` Header bit flips | Pi 5 `tmpfs` | 20 | Passed (`0.392 s`) |
-| `F4` Rotation & retention | Pi 5 microSD (`ext4`) | 5 | Passed (`53.917 s`) |
-| `F5` Burst overload (`SIGSTOP`) | Pi 5 microSD (`ext4`) | 5 | Passed (`15.001 s`) |
-| `F6` `dm-flakey` (`batch100` / `odirect`) | CI `ext4` (`76b5001`, run `50705863922`) | 10 each | **0** pre-drop lost, 0 dups, 0 bad |
-| `F6` `dm-flakey` (`none` / `naive`) | CI `ext4` (`76b5001`, run `50705863922`) | 10 each | **153,640** / **136,653** lost |
-| `E4` `600 s` soak (`10k ev/s`, `stress-ng` 2–3) | Pi 5 microSD (`ext4`) | 1 | `6,000,000` committed, `0` drops, `0` ovf, `60.8/113.2/121.6 ms`, `4,164,999` retained |
+| `F1` `SIGKILL` crash | Pi 5 microSD (`ext4`) | 100 | Passed (569.892 s) |
+| `F2` Synthetic torn tail | Pi 5 `tmpfs` | 50 | Passed (1.517 s) |
+| `F3` Record flips & `zero_hole` | Pi 5 `tmpfs` | 50 | Passed (0.901 s) |
+| `F3b` Header bit flips | Pi 5 `tmpfs` | 20 | Passed (0.392 s) |
+| `F4` Rotation & retention | Pi 5 microSD (`ext4`) | 5 | Passed (53.917 s) |
+| `F5` Burst overload (`SIGSTOP`) | Pi 5 microSD (`ext4`) | 5 | Passed (15.001 s) |
+| `F6` `dm-flakey` (`batch100` / `odirect`) | CI `ext4` (`76b5001`, run 50705863922) | 10 each | **0** pre-drop lost, 0 dups, 0 bad |
+| `F6` `dm-flakey` (`none` / `naive`) | CI `ext4` (`76b5001`, run 50705863922) | 10 each | **153,640** / **136,653** lost |
+| `E4` 600 s soak (`10k ev/s`, `stress-ng` 2–3) | Pi 5 microSD (`ext4`) | 1 | 6,000,000 committed, 0 drops, 0 ovf, `60.8/113.2/121.6 ms`, 4,164,999 retained |
 
 ![E3 resilience and E4 soak results](analysis/figures/e3_e4_resilience_soak.png)
 
 The soak committed 6,000,000 records. Recovery found 4,164,999 consecutive records because the writer keeps only the latest 16 segments. Older segments had rotated out.
 
 ### Benchmark Provenance & Write-Budget Accounting
-- **Platform:** Raspberry Pi 5 (`aarch64`, microSD `ext4` for `E1`/`E1b`/`E4`/`F1`/`F4`/`F5`; RAM/`tmpfs` for `E2`/`F2`/`F3`/`F3b`); GitHub Actions `ubuntu-latest` (`ext4` `dm-flakey` `drop_writes`, commit `76b5001`, run `50705863922`) for `F6`.
-- **Logical writes:** `1,019,214,720 B` directly measured + `445,944,960 B` reconstructed E3 lower bound + `~1,200,000 B` estimated (`fsync-batch1` `r0`) = `~1,466,359,680 B` (below `2.00 GB` cap).
-- **Block-layer writes (`/sys/block/mmcblk0/stat`):** `3,361,705,984 B` campaign total (`3,363,893,248 B` full-session delta; below `5.00 GB` abort guard).
+- The Raspberry Pi 5 ran the storage benchmarks on microSD with ext4. E2, F2, F3 and F3b used RAM. F6 ran on GitHub Actions with ext4 and `dm-flakey`.
+- The current Pi reports its card as SD128 (127.83 GB). The archived measurements don’t identify the original card model.
+- **Logical writes:** 1,019,214,720 B directly measured + 445,944,960 B reconstructed E3 lower bound + `~1,200,000 B` estimated (`fsync-batch1` `r0`) = `~1,466,359,680 B` (below 2.00 GB cap).
+- **Block-layer writes (`/sys/block/mmcblk0/stat`):** 3,361,705,984 B campaign total (3,363,893,248 B full-session delta; below 5.00 GB abort guard).
 
 ---
 
@@ -201,19 +204,26 @@ python3 scripts/gen_format_doc.py --build-dir build --out docs/format.md
 make fuzz-smoke
 ```
 
-*(Advanced: regenerate CSV + `plot_data.json` from your own logs with `python3 analysis/analyze_results.py --raw-dir <dir> --f6-log <log> --out-csv my-results.csv --out-plot-data my-plots.json`. Use `--v1-evidence` only to reproduce the original campaign from its archived inputs.)*
+To analyze your own campaign, replace the example paths below. Omit `--f6-log` if you have no F6 trials. Missing inputs and empty reports fail before the tools replace existing output.
+
+```bash
+python3 analysis/analyze_results.py --raw-dir my-logs --f6-log my-f6.log \
+  --out-csv my-results.csv --out-plot-data my-plots.json
+python3 analysis/plot_graphs.py --plot-data my-plots.json --out-dir my-figures
+```
+
+Use `--v1-evidence` only with the original archived inputs. For mixed histogram overflows the plot shows the median when the middle sample or samples are known. A hatched bar shows a lower bound when they aren’t.
 
 ---
 
 ## Measurement Limitations & Known Caveats
 
 - **RAM demo vs card benchmarks:** `docs/demo.gif` runs in `tmpfs`; `E1`/`E1b`/`E4`/`F1`/`F4`/`F5` ran on Pi 5 microSD `ext4`.
-- **Histogram ceiling:** The `2^32 ns` (`4,294.967 ms`) histogram overflows for multi-second stalls (`fsync-batch64`, `odirect-10ms`). Censored quantiles are never shown as exact percentiles.
-- **Short rate ramp:** `E1b` (`2 s`) measures short bursts, not indefinitely sustained throughput.
-- **Single-record sync (`fsync-batch1`):** `r0` hit the `60 s` timeout (`~1.2 MB` logical est. / `306,475,008 B` block); remaining repetitions were skipped under budget protection.
-- **Block-layer vs NAND/FTL:** `/sys/block/mmcblk0/stat` excludes internal microSD FTL garbage collection and wear leveling; `40 TB` TBW percentages are illustrative only.
+- **Histogram ceiling:** The `2^32 ns` (4,294.967 ms) histogram overflows for multi-second stalls (`fsync-batch64`, `odirect-10ms`). Censored quantiles are never shown as exact percentiles.
+- **Short rate ramp:** `E1b` (2 s) measures short bursts, not indefinitely sustained throughput.
+- **Block-layer vs NAND/FTL:** `/sys/block/mmcblk0/stat` excludes internal microSD FTL garbage collection and wear leveling; 40 TB TBW percentages are illustrative only.
 - **No physical power-cut testing:** `dm-flakey` tests Linux block-layer sync discipline, not volatile microSD caches or hardware write reordering.
-- **Fuzzing scope:** `5,801,564` libFuzzer runs (`61 s`, `a83d8b3`, CI run `50771562235`) exercise `bb_recover_scan_ex()`; directory-level recovery and repair are covered by integration tests and `simfs`. It does not prove exhaustive correctness.
+- **Fuzzing scope:** 5,801,564 libFuzzer runs (61 s, `a83d8b3`, CI run 50771562235) exercise `bb_recover_scan_ex()`; directory-level recovery and repair are covered by integration tests and `simfs`. It does not prove exhaustive correctness.
 - **No certification:** Does not claim compliance with DO-178, ISO 26262, or any EDR standard.
 
 ---
@@ -223,7 +233,7 @@ make fuzz-smoke
 - [docs/architecture.md](docs/architecture.md) — Data flow, 9-stage event lifecycle, exact rotation sequence, and durability matrix.
 - [docs/design-decisions.md](docs/design-decisions.md) — Engineering trade-offs, histogram limits, and rejected alternatives.
 - [docs/format.md](docs/format.md) — Script-generated WAL binary format walkthrough with real hexdumps.
-- [docs/interview.md](docs/interview.md) — 12 concise engineering Q&A grounded in actual measurements.
+- [docs/technical-faq.md](docs/technical-faq.md) — Answers about replay, storage stalls and test coverage.
 - [CHANGELOG.md](CHANGELOG.md) — Release history and fixes.
 - [results/eval_summary.csv](results/eval_summary.csv) · [results/plot_data.json](results/plot_data.json) — Machine-readable summaries and plot dataset.
 

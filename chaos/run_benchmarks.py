@@ -38,7 +38,7 @@ DEFAULT_GOV_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
 DEFAULT_TEMP_PATH = Path("/sys/class/thermal/thermal_zone0/temp")
 DEFAULT_SEED = 20261221
 
-# Locked E1 matrix: (mode_id, writer_role, cli_mode, sync_ms, batch, rate_evps, duration_s, reps, est_pad_mb)
+# E1 matrix: (mode_id, writer_role, cli_mode, sync_ms, batch, rate_evps, duration_s, reps, est_pad_mb)
 E1_MATRIX = [
     ("none",             "writer",       "none",            100, 64, 50_000, 10, 3, 0.0),
     ("fdatasync-100ms",  "writer",       "fdatasync-batch", 100, 64, 50_000, 10, 3, 0.0),
@@ -49,7 +49,7 @@ E1_MATRIX = [
     ("naive",            "naive_writer", "naive",             0, 64, 50_000, 10, 3, 0.0),
 ]
 
-# Locked E1b matrix: (mode_id, cli_mode, sync_ms, batch, rates, step_s, est_pad_mb)
+# E1b matrix: (mode_id, cli_mode, sync_ms, batch, rates, step_s, est_pad_mb)
 E1B_MATRIX = [
     ("none",             "none",            100, 64, [50_000, 100_000, 200_000], 2, 0.0),
     ("fdatasync-100ms",  "fdatasync-batch", 100, 64, [50_000, 100_000, 200_000], 2, 0.0),
@@ -59,7 +59,7 @@ E1B_MATRIX = [
     ("odirect-10ms",     "odirect",          10, 64, [50_000, 100_000, 200_000], 2, 1.2),
 ]
 
-# Locked E3 counts on Pi (F2/F3/F3b in /dev/shm -> 0 B card; F1/F4/F5 on card)
+# E3 counts on Pi (F2/F3/F3b in /dev/shm -> 0 B card; F1/F4/F5 on card)
 E3_CASES = [
     ("F1",  100, 320_000_000 + 20_500_000),  # 5 modes x 20 trials x 10k x 64 B x 5 s + ~20.5 MB odirect PAD
     ("F2",   50, 0),

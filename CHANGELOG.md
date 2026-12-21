@@ -2,6 +2,13 @@
 
 All notable changes to **blackbox-flight-recorder** are documented here.
 
+## [v1.0.2] — 2026-12-21
+
+- Show exact p99 medians when enough runs fall below the histogram limit. Mark uncertain medians as lower bounds.
+- Reject missing benchmark inputs and empty reports before writing output files.
+- Read F6 JSON records regardless of field order, spacing or CI timestamps.
+- Explain the single-record sync timeout and separate historical measurements from subsequent CI checks. The [technical FAQ](docs/technical-faq.md) covers recovery, storage and fault testing.
+
 ## [v1.0.1] — 2026-12-21
 
 - Run the C and Python suites in temporary RAM storage with `bash scripts/test_ram.sh`. The command fails if pytest skips a test.
@@ -24,7 +31,7 @@ First stable release of the C11 telemetry recorder for Linux on x86-64 and ARM64
 - **Durability modes**: `none`, `fdatasync-batch`, `fsync-every` (calls `fdatasync()` per batch), `odirect`, and deliberately weak `naive` baseline (`fwrite` + `fflush`).
 - **Crash recovery & repair**: `STRICT` mode for sealed segments and `--crash-tolerant --repair` for unclean final segments (saving discarded tail bytes to `.wal.discarded`).
 - **Verification suite**: `F1–F5` chaos harness, `F6` 40/40 `ext4` `dm-flakey` `drop_writes` trials, `simfs` crash simulator (`898` images), ASan/UBSan + TSan on `x86_64` and `arm64` CI, and `clang` libFuzzer harness (`5,801,564` executions in `61 s` at `a83d8b3`, CI run `50771562235`).
-- **Portfolio documentation & demo**: `README.md`, `docs/architecture.md`, `docs/design-decisions.md`, script-generated `docs/format.md`, 12-Q `docs/interview.md`, `docs/demo.gif`, sanitized `results/plot_data.json`, and 4 Matplotlib figures.
+- **Portfolio documentation & demo**: `README.md`, `docs/architecture.md`, `docs/design-decisions.md`, script-generated `docs/format.md`, technical FAQ, `docs/demo.gif`, sanitized `results/plot_data.json`, and 4 Matplotlib figures.
 
 ### Reproducibility and measurement details
 - Corrected durability docs to reflect that `fsync-every` calls `fdatasync()` per batch and matched the exact rotation sequence in `src/wal_io.c`.
@@ -37,7 +44,7 @@ First stable release of the C11 telemetry recorder for Linux on x86-64 and ARM64
 
 ### Supported Platforms & Deviations
 - **Supported:** Linux (`x86_64` and `aarch64`). Tested on Raspberry Pi 5 (microSD `ext4` + `tmpfs`) and GitHub Actions (`ubuntu-latest` and `ubuntu-24.04-arm`).
-- **Approved deviation:** `E1` `fsync-batch1` `r0` timed out at `60 s` (`~1.2 MB` logical est. / `306,475,008 B` block, `~255.4×` est.); remaining `fsync-batch1` runs in `E1` and `E1b` were skipped under the `5.00 GB` budget guard.
+- **Benchmark limitation:** `E1` `fsync-batch1` `r0` timed out at `60 s` (`~1.2 MB` logical est. / `306,475,008 B` block, `~255.4×` est.); remaining `fsync-batch1` runs in `E1` and `E1b` were skipped under the `5.00 GB` budget guard.
 - **Caveats:** No aviation/automotive certification or standards compliance is claimed. `dm-flakey` validates block-layer sync discipline, not physical microSD power-loss survival or controller caches. TBW percentages are illustrative only.
 
 ### License

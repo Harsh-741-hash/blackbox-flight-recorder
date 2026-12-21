@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate Phase 5 raw JSONL records (+ Phase 4 F6 CI log) into results/eval_summary.csv
+"""Aggregate benchmark JSONL records and an optional F6 CI log into results/eval_summary.csv
 and export a sanitized public results/plot_data.json for clean-checkout plotting.
 
 Evidence & statistics policy:
@@ -37,13 +37,23 @@ def load_jsonl(path):
 
 def parse_f6_ci_log(log_path):
     p = Path(log_path)
-    if not p.is_file():
-        return []
     trials = []
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-        idx = line.find('{"case": "F6"')
-        if idx >= 0:
-            trials.append(json.loads(line[idx:]))
+    decoder = json.JSONDecoder()
+    for number, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        # GitHub logs prepend timestamps and job labels to the JSON payload.
+        start = line.find("{")
+        if start < 0:
+            continue
+        try:
+            record, _ = decoder.raw_decode(line, start)
+        except json.JSONDecodeError as exc:
+            if '"F6"' in line and '"case"' in line:
+                raise ValueError(f"{p}:{number}: malformed F6 JSON") from exc
+            continue
+        if record.get("case") == "F6":
+            trials.append(record)
+    if not trials:
+        raise ValueError(f"No F6 trials found in {p}")
     return trials
 
 
@@ -135,24 +145,25 @@ def classify_quantile_series(entries):
         else:
             in_range_vals.append(e["value_ns"] / 1e6)
 
+    median = censored_median(in_range_vals, ovf_count)
     if ovf_count == 0:
-        return statistics.median(in_range_vals), "in_range"
+        return median, "in_range"
     if ovf_count == n:
         return None, "overflow_censored"
+    return median, f"mixed_{ovf_count}of{n}_overflow"
 
-    # Mixed censoring: compute exact median ONLY if both middle ranks fall in-range.
-    # Since every censored value is >= HIST_RANGE_LIMIT_MS > every in-range value,
-    # sorting with +inf placeholders yields an exact median iff the middle element(s) are finite.
-    extended = sorted(in_range_vals) + [float("inf")] * ovf_count
-    status = f"mixed_{ovf_count}of{n}_overflow"
-    if n % 2 == 1:
-        m = extended[n // 2]
-        return (m if m != float("inf") else None), status
-    lo = extended[n // 2 - 1]
-    hi = extended[n // 2]
-    if lo != float("inf") and hi != float("inf"):
-        return 0.5 * (lo + hi), status
-    return None, status
+
+def censored_median(measured, overflow):
+    """An exact median needs both central ranks below the histogram ceiling."""
+    n = len(measured) + overflow
+    if len(measured) <= n // 2:
+        return None
+    ordered = sorted(measured)
+    return (ordered[(n - 1) // 2] + ordered[n // 2]) / 2
+
+
+def has_plot_data(data):
+    return any(data.get(key) for key in ("e1", "e1b", "e2", "f6", "e4_samples"))
 
 
 def _e1_series(sub, val_key, q, count_key=None, ovf_key=None, max_key=None):
@@ -605,18 +616,27 @@ def is_v1_dataset(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-dir", type=Path, required=True, help="dir containing e1/e1b/e2/e3/e4.jsonl")
-    parser.add_argument("--f6-log", type=Path, help="saved Phase 4 GitHub Actions f6_trials.log")
+    parser.add_argument("--f6-log", type=Path, help="saved GitHub Actions f6_trials.log")
     parser.add_argument("--out-csv", type=Path, default=Path("results/eval_summary.csv"))
     parser.add_argument("--out-plot-data", type=Path, help="optional path to write sanitized plot_data.json")
     parser.add_argument("--v1-evidence", action="store_true",
                         help="restore historical annotations for the archived v1.0 campaign")
     args = parser.parse_args()
-    if args.out_plot_data or args.v1_evidence:
-        pdata = export_plot_data(args.raw_dir, args.f6_log, v1=args.v1_evidence)
-        if args.v1_evidence and not is_v1_dataset(pdata):
-            parser.error("inputs do not reproduce the v1.0 plot dataset")
+    if not args.raw_dir.is_dir():
+        parser.error(f"Raw input directory not found: {args.raw_dir}")
+    try:
+        rows = build_rows(args.raw_dir, args.f6_log, v1=args.v1_evidence)
+        if not rows:
+            parser.error("No benchmark results found")
+        if args.out_plot_data or args.v1_evidence:
+            pdata = export_plot_data(args.raw_dir, args.f6_log, v1=args.v1_evidence)
+            if not has_plot_data(pdata):
+                parser.error("No plottable measurements found")
+            if args.v1_evidence and not is_v1_dataset(pdata):
+                parser.error("inputs do not reproduce the v1.0 plot dataset")
+    except (OSError, ValueError, KeyError) as exc:
+        parser.error(f"Invalid benchmark input: {exc}")
 
-    rows = build_rows(args.raw_dir, args.f6_log, v1=args.v1_evidence)
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=FIELDS, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
