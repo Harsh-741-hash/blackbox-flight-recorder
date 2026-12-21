@@ -9,6 +9,8 @@ User=REPLACE_USER
 ExecStart=/REPLACE_BIN/bb_writer --name /bb_ring --cpu 1 --dir /REPLACE_WAL --mode fdatasync-batch --sync-ms 100 --exit-on-idle 0
 Restart=on-failure
 RestartSec=2s
+# Exit 3 means the log needs a person to look at it. Retrying cannot fix that.
+RestartPreventExitStatus=3
 KillSignal=SIGTERM
 TimeoutStopSec=30s
 

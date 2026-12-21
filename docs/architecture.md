@@ -1,6 +1,6 @@
 # Architecture
 
-Navigation: [README](../README.md) · [Design Decisions](design-decisions.md) · [WAL Format](format.md) · [Technical FAQ](technical-faq.md) · [Benchmark CSV](../results/eval_summary.csv)
+Navigation: [README](../README.md) · [Design Decisions](design-decisions.md) · [WAL Format](format.md) · [Technical FAQ](technical-faq.md) · [Benchmark CSV](../results/eval_summary_v2.csv)
 
 Two processes share a ring in shared memory. The producer fills it and the writer drains it to log files.
 
@@ -117,7 +117,7 @@ The code is in `src/wal_io.c`, in `bb_wal_writer_seal_current` and `bb_wal_write
 
 The writer cannot know whether the last shutdown was clean. Before it writes anything new, it does the following:
 
-1. Scans the directory in crash-tolerant mode without changing it. If valid records follow a damaged nonzero slot in the final segment, the writer exits 3. Pass `--accept-discard` to repair anyway.
+1. Scans the directory in crash-tolerant mode without changing it. If valid records follow a damaged nonzero slot in the final segment, the writer exits 3. Pass `--accept-discard` to repair anyway. The example systemd unit does not restart the writer after exit 3.
 2. Copies any unusable tail of the final segment to `bb_seg_<id>.wal.discarded`, cuts it off, and syncs the file and the directory. It prints the discarded counts and the backup path to stderr.
 3. Removes a 0-byte final segment and keeps its `.wal.discarded` file. An empty file in the middle of the log would count as corruption.
 4. Checks that the repaired log passes strict recovery with exit code 0 or 2. Code 3 stops the writer.
