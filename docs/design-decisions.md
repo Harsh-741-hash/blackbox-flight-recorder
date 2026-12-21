@@ -1,76 +1,37 @@
-# Design Decisions & Trade-Offs
+# Why the recorder works this way
 
-Navigation: [README](../README.md) · [Architecture](architecture.md) · [WAL Format](format.md) · [Interview Q&A](interview.md) · [Benchmark CSV](../results/eval_summary.csv)
+[README](../README.md) · [Architecture](architecture.md) · [WAL format](format.md) · [Measurements](../results/eval_summary.csv)
 
-This document records the key architectural decisions made in **blackbox-flight-recorder**, rejected alternatives, and honest engineering trade-offs.
+## Keep the producer running during a storage stall
 
-## 1. Pure C11 + POSIX Shared Memory
+A slow card can tie up the writer for seconds. Putting the producer in another process lets it keep sampling until the POSIX shared-memory ring fills. With 65,536 slots at 50,000 events/s, an empty ring buys about 1.31 seconds if the writer stops completely. After that the producer counts drops.
 
-- **Decision:** Implement producer, writer, recovery engine, and core libraries in strict C11 (`-std=c11 -Wall -Wextra -Werror -O2`) using POSIX `shm_open` / `mmap` and standard `_Atomic` primitives.
-- **Rejected alternative:** Unix domain sockets, pipes, or a higher-level runtime.
-- **Trade-off:** Pipes and sockets require kernel copies and syscalls per batch, increasing jitter under load. Shared memory keeps the producer hot path syscall-free at the cost of manual layout assertions and explicit startup coordination.
+C11 atomics let the two processes hand off slots without a mutex. Only the producer publishes the head and only the writer advances the tail. A second producer would break that ownership rule.
 
-## 2. Single-Producer / Single-Consumer (SPSC) Ring
+## Make damage easy to locate
 
-- **Decision:** Lock-free SPSC ring with cache-line-padded `head`, `tail`, and `dropped` counters and `acquire`/`release` memory ordering.
-- **Rejected alternative:** MPMC ring or mutex-protected ring.
-- **Trade-off:** MPMC requires CAS loops and complicates sequence continuity. SPSC matches a single telemetry stream cleanly and provides non-blocking push with explicit drop counting.
+The header and each record occupy 64 bytes. A scanner can find the next slot by adding 64, even if a damaged record contains nonsense. CRC-32C checks each slot independently. The ARMv8 instruction and the portable lookup table produce the same checksum. Neither protects against someone deliberately editing the data and recomputing the CRC.
 
-## 3. Fixed 64-Byte Records & Header
+## Decide when a slot can be reused
 
-- **Decision:** Fix both `bb_seg_header_t` and `bb_record_t` at 64 bytes (`64` slots per 4 KiB block).
-- **Rejected alternative:** Variable-length length-prefixed frames or JSON lines.
-- **Trade-off:** Fixed slots align to cache lines, 512 B sectors, and 4096 B pages, enabling zero-allocation scanning in `recover_core.c`. Sparse payloads waste bytes compared to variable-length encoding.
+Waiting for every sync keeps unsynchronized batches in the ring longer. Releasing slots after a buffered write keeps the producer moving, but a power loss can erase data the ring has already given up. The CLI calls the per-batch policy `fsync-every`. It uses `fdatasync()`, as does the timer in `fdatasync-batch`. A timer cannot bound latency while the writer is blocked in the kernel.
 
-## 4. Castagnoli CRC-32C + ARMv8 Acceleration
+Direct I/O adds an alignment constraint. If a flush comes due with just one record in an empty 4 KiB data block, the writer fills the other 63 slots with checksummed `PAD` records. This costs space and bandwidth, but a later append never has to overwrite that block.
 
-- **Decision:** Use CRC-32C (`0x82F63B78` reflected) for accidental-corruption detection, with runtime dispatch via `getauxval(AT_HWCAP)` (`HWCAP_CRC32` under `#if defined(__aarch64__) && defined(__linux__)`) and a slice-by-8 software fallback.
-- **Rejected alternative:** IEEE CRC-32 or cryptographic hashes.
-- **Trade-off:** Hardware CRC instructions on ARM64 significantly cut per-record CPU overhead (`E2`: `4,664.62 MB/s`, `13.72 ns/rec` hw vs `1,242.9 MB/s`, `51.49 ns/rec` sw — `3.753×` speedup on Pi 5). CRC-32C detects accidental corruption; it does **not** authenticate data against deliberate modification (and an unkeyed cryptographic hash alone would not authenticate against an adversary either without a key/MAC).
+## Close one segment before opening the next
 
-## 5. Durability Policies & the `fsync-every` CLI Name
+The writer synchronizes the old file before rotation, even in `none` mode. It also synchronizes the directory after creating the next file. A file sync alone cannot guarantee that the name survives. The cost is visible in the [E1 seal timings](../README.md#measured-results).
 
-- **Decision:** Implement four WAL policies (`none`, `fdatasync-batch`, `fsync-every`, `odirect`) plus the deliberately weak `naive` (`fwrite` + `fflush`) baseline.
-- **Important implementation note:** The CLI mode named `fsync-every` calls **`fdatasync()` (`bb_fdatasync_retry`)** after every submitted batch — not `fsync()`. Directory metadata operations (`bb_fsync_dir`) call `fsync()`. We preserve the existing CLI identifier and document the exact underlying syscall.
-- **Trade-off (`E1`, 3 reps, Pi 5 microSD `ext4`, histogram limit `4,294.967 ms = 2^32 ns`):**
-  - `none`: `48,373.7 ev/s` (write-return only, not durable on power loss), `1.004×` block amp; lost `153,640` pre-drop records in `F6`.
-  - `fdatasync-batch (100 ms)`: `49,944.3 ev/s`, `0` drops, `71.303 / 121.635 / 142.606 ms` durable commit (in range), `1.071×` block amp; lost `0` in `F6`.
-  - `fsync-every (batch 64)`: `13,996.8 ev/s`, `883,237` drops, `8.967×` amp; commit latency overflowed the `2^32 ns` histogram in 3/3 runs (`365,296` overflow samples, `≥4,294.967 ms`, max `4,739.417 ms`).
-  - `fsync-every (batch 1)`: incomplete 60 s timeout (`~1.2 MB` logical est. / `306,475,008 B` block, `~255.4×` est.); remaining runs skipped under the approved `5.00 GB` budget guard.
-  - `odirect (10 ms)`: `15,075.3 ev/s`, `850,787` drops, `7.988×` amp; `228,858` overflow samples across 3/3 runs (p50 mixed censoring: `4,160.750 ms` median with 2/3 in-range and 1/3 overflow; p99/p99.9 censored `≥4,294.967 ms`, max `4,678.368 ms`); lost `0` in `F6`.
+The retention limit counts segments. Padding and a partly filled newest segment both affect how much telemetry fits. Use the oldest recovered sequence to see where the retained history starts.
 
-## 6. Append-Only `O_DIRECT` with `PAD` Records
+## Recover without guessing the order
 
-- **Decision:** Fill partial 4096 B `O_DIRECT` blocks with valid-CRC `BB_EVT_PAD` records (`event_type = 5`, `seq = 0`) instead of rewriting partial blocks in place, and omit any clean-close flag from block 0 (`bb_seg_header_t`).
-- **Rejected alternative:** Read-modify-write of partial 4 KiB blocks or rewriting block 0 on clean shutdown.
-- **Trade-off:** Avoids exposing already-committed records to mid-rewrite corruption at a small space cost.
+Segment IDs establish order. A changed epoch starts a new sequence space, so a low sequence after a producer restart is valid. If the writer dies after a sync but before releasing the corresponding slots, replay can produce the same `(epoch, sequence)` twice.
 
-## 7. Seal-Before-Rotate & Directory Synchronization
+Use strict recovery first. After an interrupted append, `--crash-tolerant` can stop at the first invalid slot in the last segment. It cannot tell a torn write from later damage at that position. Earlier segments still have to pass strict checks. Inspect the report before using `--repair`, which saves the removed suffix in a `.wal.discarded` file.
 
-- **Decision:** Seal segment `N` with `fdatasync(seg_N_fd)` (even in `none` mode), close it, exclusively create segment `N+1`, and immediately call `fsync(dir_fd)`.
-- **Trade-off:** Introduces a once-per-segment seal spike (e.g., `378.958 ms` median in `none` mode during `E1`), reported separately from steady-state latency, in exchange for `STRICT`-safe sealed segments.
+## Bound the measurement cost
 
-## 8. SHM Tail Advancement & At-Least-Once Replay
+The latency histogram has a fixed memory footprint. Beyond 2³² ns (about 4.295 seconds) it can count overflows but cannot place a percentile precisely. A maximum tells you how slow the worst sample was, not where p99 fell.
 
-- **Decision:** In `odirect` mode, keep staged records unacked in SHM until both `write()` and `fdatasync()` succeed. In buffered modes (`none`, `fdatasync-batch`), advance `tail` after `write()` completes (with `fdatasync-batch` rolling back `total_ack` if an immediately due `fdatasync()` fails). In `fsync-every`, advance after `write()` + `fdatasync()`.
-- **Trade-off:** Guarantees no silent loss of `odirect` staged records on `SIGKILL`, while accepting possible duplicates on replay (`dup_seqs` in `bb_recover`). It does **not** guarantee exactly-once delivery or power-loss survival of unsynced buffered writes.
-
-## 9. `STRICT` vs. `--crash-tolerant` Recovery
-
-- **Decision:** Enforce `STRICT` on sealed segments (`1..N-1`) and clean final segments; allow `--crash-tolerant` solely on the final segment after an unclean shutdown or `dm-flakey` drop.
-- **Trade-off:** Stops at the first zero/invalid slot on the final segment (saving discarded bytes to `.wal.discarded` under `--repair`), returning the directory to `STRICT`-clean state without hiding corruption.
-
-## 10. Segment Retention Policy
-
-- **Decision:** Cap retained segments at `--max-segments` (default `16`), allowing a temporary extra segment until the replacement contains successfully synced telemetry.
-- **Trade-off:** Bounds storage (`E4` retained `4,164,999 / 6,000,000` contiguous records) and prevents empty restart loops from evicting real telemetry.
-
-## 11. Fixed-Range Log-Linear Histogram (`2^32 ns` Cap)
-
-- **Decision:** Fixed 2 KiB log-linear histogram (`32 octaves × 8 sub-buckets`, `<= 12.5%` bin width) covering `[0, 2^32) ns` (`~4,294.967 ms`), with `overflow_count` and exact `max_ns`.
-- **Limitation & future work:** In `include/latency_hist.h`, `bb_hist_quantile()` returns `max_ns` as a fallback when a requested quantile lands in overflow. Analysis scripts therefore evaluate overflow per run and report censored quantiles as `≥4,294.967 ms` (never as exact percentiles). Extending the histogram range (e.g., to `2^36 ns` / `68.7 s`) is future work and is **not** retroactively applied to collected data.
-
-## 12. Write-Budget Protection in Benchmarks
-
-- **Decision:** `2.00 GB` logical cap and `5.00 GB` `/sys/block/mmcblk0/stat` hard abort guard with fail-closed `CampaignState`.
-- **Trade-off:** Extra state-management complexity in `chaos/run_benchmarks.py`, which successfully halted runaway microSD wear during `fsync-batch1`.
+The Pi campaign had separate limits of 2 GB of logical writes and 5 GB of block writes. A single-record sync trial hit the 60-second timeout. Repeating it would have spent more of the card budget without producing a comparable steady-state result.

@@ -23,7 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from analyze_results import HIST_RANGE_LIMIT_MS, export_plot_data
+from analyze_results import HIST_RANGE_LIMIT_MS, export_plot_data, is_v1_dataset
 
 COLORS = {
     "none": "#6c757d",
@@ -38,7 +38,7 @@ COLORS = {
 }
 
 
-def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS):
+def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS, *, v1=False):
     modes = []
     for r in e1_entries:
         if r["mode_id"] not in modes:
@@ -92,7 +92,7 @@ def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS):
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, rotation=20, ha="right", fontsize=8.5)
     ax1.set_ylabel("Committed Throughput (events/s)")
-    ax1.set_title("E1: Committed Throughput (Pi 5 microSD ext4)")
+    ax1.set_title("E1: Committed Throughput (Pi 5 microSD ext4)" if v1 else "E1: Committed throughput")
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
 
     for i, (h, c, note) in enumerate(zip(lat_heights, lat_censored, lat_max_notes)):
@@ -126,7 +126,8 @@ def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS):
 
     fig.suptitle(
         "E1 — Durability vs. Throughput & Latency (median & [min, max], 3 reps)\n"
-        "fsync-batch1 omitted: r0 timed out at 60 s (~1.2 MB logical / ~306.5 MB blk, ~255x est.); r1/r2 skipped (budget protection)",
+        "fsync-batch1 omitted: r0 timed out at 60 s (~1.2 MB logical / ~306.5 MB blk, ~255x est.); r1/r2 skipped (budget protection)"
+        if v1 else "E1 — Throughput and latency (median and range)",
         fontsize=10.3,
     )
     fig.tight_layout()
@@ -134,7 +135,7 @@ def plot_e1(e1_entries, out_dir, limit_ms=HIST_RANGE_LIMIT_MS):
     plt.close(fig)
 
 
-def plot_e1b(e1b_entries, out_dir):
+def plot_e1b(e1b_entries, out_dir, *, v1=False):
     modes = []
     for r in e1b_entries:
         if r["mode_id"] not in modes:
@@ -149,13 +150,15 @@ def plot_e1b(e1b_entries, out_dir):
     ax.plot([0, 200], [0, 200], "k--", alpha=0.4, label="ideal (requested = committed)")
     ax.set_xlabel("Requested Producer Rate (k events/s)")
     ax.set_ylabel("Achieved Committed Throughput (k events/s)")
-    ax.set_title("E1b — 2 s Short Burst Rate Ramp (Pi 5 microSD ext4; not indefinite steady-state)")
-    ax.text(
-        0.02, 0.96,
-        "fsync-batch1 (5k/10k/20k) intentionally omitted\nunder approved 5.00 GB budget protection",
-        transform=ax.transAxes, va="top", fontsize=8.5,
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fff3cd", edgecolor="#856404", alpha=0.9),
-    )
+    ax.set_title("E1b — 2 s Short Burst Rate Ramp (Pi 5 microSD ext4; not indefinite steady-state)"
+                 if v1 else "E1b — Requested and committed rates")
+    if v1:
+        ax.text(
+            0.02, 0.96,
+            "fsync-batch1 (5k/10k/20k) intentionally omitted\nunder approved 5.00 GB budget protection",
+            transform=ax.transAxes, va="top", fontsize=8.5,
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="#fff3cd", edgecolor="#856404", alpha=0.9),
+        )
     ax.legend(fontsize=8.5, loc="lower right")
     ax.grid(True, linestyle="--", alpha=0.4)
     fig.tight_layout()
@@ -163,7 +166,7 @@ def plot_e1b(e1b_entries, out_dir):
     plt.close(fig)
 
 
-def plot_e2(d, out_dir):
+def plot_e2(d, out_dir, *, v1=False):
     names = ["crc32c_sw\n(slice-by-8 LUT)", "crc32c_hw\n(ARMv8 __crc32cd)"]
     mbps = [d["sw_mbps"], d["hw_mbps"]]
     ns_rec = [d["sw_ns_per_rec"], d["hw_ns_per_rec"]]
@@ -184,22 +187,33 @@ def plot_e2(d, out_dir):
     for bar, v in zip(b2, ns_rec):
         ax2.text(bar.get_x() + bar.get_width() / 2, v, f"{v:.2f} ns", ha="center", va="bottom", fontsize=9)
 
-    fig.suptitle(f"E2 — CRC-32C SW vs. HW on Pi 5 (RAM only, 10M × 64 B, CPU 0, parity={d['parity_ok']})", fontsize=11.0)
+    fig.suptitle(f"E2 — CRC-32C SW vs. HW on Pi 5 (RAM only, 10M × 64 B, CPU 0, parity={d['parity_ok']})"
+                 if v1 else f"E2 — CRC-32C software vs. hardware (parity={d['parity_ok']})",
+                 fontsize=11.0)
     fig.tight_layout()
     fig.savefig(out_dir / "e2_crc32c_speedup.png", dpi=150)
     plt.close(fig)
 
 
-def plot_e3_e4(f6_summary, e4_samples, out_dir):
+def plot_e3_e4(f6_summary, e4_samples, out_dir, *, v1=False):
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.2))
 
     f6_modes = ["none", "naive", "batch100", "odirect"]
     by_mode = {row["mode"]: row["lost_pre_drop_sum"] for row in f6_summary}
-    lost_sums = [by_mode.get(m, 0) for m in f6_modes]
+    f6_modes = [m for m in f6_modes if m in by_mode]
+    lost_sums = [by_mode[m] for m in f6_modes]
     f6_labels = ["none\n(CI ctrl)", "naive\n(CI weak ref)", "batch100\n(CI sync)", "odirect\n(CI sync)"]
+    if not v1:
+        counts = {row["mode"]: row["trials"] for row in f6_summary}
+        f6_labels = [f"{m}\n(n={counts[m]})" for m in f6_modes]
+    if not f6_modes:
+        ax1.text(0.5, 0.5, "No F6 data", transform=ax1.transAxes, ha="center")
+        ax1.set_axis_off()
     bars = ax1.bar(f6_labels, lost_sums, color=[COLORS.get(m, "#333") for m in f6_modes], edgecolor="black", linewidth=0.6)
-    ax1.set_ylabel("Total Pre-Drop Acknowledged Records Lost (10 trials)")
-    ax1.set_title("E3 / F6 — Pre-Drop Loss (CI dm-flakey ext4, 76b5001)")
+    ax1.set_ylabel("Total Pre-Drop Acknowledged Records Lost (10 trials)"
+                   if v1 else "Pre-drop acknowledged records lost (total)")
+    ax1.set_title("E3 / F6 — Pre-Drop Loss (CI dm-flakey ext4, 76b5001)"
+                  if v1 else "F6 — Pre-drop loss")
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
     for bar, v in zip(bars, lost_sums):
         ax1.text(bar.get_x() + bar.get_width() / 2, v, f"{v:,}", ha="center", va="bottom", fontsize=9)
@@ -217,12 +231,14 @@ def plot_e3_e4(f6_summary, e4_samples, out_dir):
         ax2b.plot(ts, blks, color="#1f77b4", linewidth=1.8, linestyle="--", label="mmcblk0 written (MB)")
         ax2b.set_ylabel("Measured Block Bytes Written (MB)", color="#1f77b4")
         ax2b.tick_params(axis="y", labelcolor="#1f77b4")
-        ax2.set_title("E4 — 10-min Soak + stress-ng (cores 2-3, Pi 5 microSD)")
+        ax2.set_title("E4 — 10-min Soak + stress-ng (cores 2-3, Pi 5 microSD)"
+                      if v1 else "E4 — Temperature and block writes")
     else:
         ax2.text(0.5, 0.5, "No E4 data", ha="center", va="center")
 
     fig.suptitle(
-        "E3 / F6 (GitHub Actions dm-flakey, not Pi microSD) & E4 (Pi 5 10-min Soak: 6M committed, 0 drops, 16-seg retention)",
+        "E3 / F6 (GitHub Actions dm-flakey, not Pi microSD) & E4 (Pi 5 10-min Soak: 6M committed, 0 drops, 16-seg retention)"
+        if v1 else "Storage fault and soak measurements",
         fontsize=10.8,
     )
     fig.tight_layout()
@@ -252,15 +268,16 @@ def main():
         pdata = json.loads(args.plot_data.read_text(encoding="utf-8"))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    v1 = is_v1_dataset(pdata)
     limit_ms = pdata.get("hist_range_limit_ms", HIST_RANGE_LIMIT_MS)
     if pdata.get("e1"):
-        plot_e1(pdata["e1"], args.out_dir, limit_ms=limit_ms)
+        plot_e1(pdata["e1"], args.out_dir, limit_ms=limit_ms, v1=v1)
     if pdata.get("e1b"):
-        plot_e1b(pdata["e1b"], args.out_dir)
+        plot_e1b(pdata["e1b"], args.out_dir, v1=v1)
     if pdata.get("e2"):
-        plot_e2(pdata["e2"], args.out_dir)
+        plot_e2(pdata["e2"], args.out_dir, v1=v1)
     if pdata.get("f6") or pdata.get("e4_samples"):
-        plot_e3_e4(pdata.get("f6", []), pdata.get("e4_samples", []), args.out_dir)
+        plot_e3_e4(pdata.get("f6", []), pdata.get("e4_samples", []), args.out_dir, v1=v1)
     print(f"Generated plots in {args.out_dir}")
 
 

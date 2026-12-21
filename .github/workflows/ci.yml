@@ -72,7 +72,6 @@ jobs:
           make fuzz-smoke
 
   # Independent job so a blocked dm-flakey kernel/sandbox never masks build/sanitizer results.
-  # Status: UNVERIFIED until executed on GitHub Actions.
   f6-probe:
     strategy:
       fail-fast: false

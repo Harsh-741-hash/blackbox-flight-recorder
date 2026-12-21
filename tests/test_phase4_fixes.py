@@ -1,4 +1,4 @@
-"""Regression tests for the 7 Phase 4 corrective pass findings."""
+"""Regression tests for writer startup, recovery and fault handling."""
 import json
 import os
 from pathlib import Path

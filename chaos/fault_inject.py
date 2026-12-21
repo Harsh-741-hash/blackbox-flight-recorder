@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 4 unprivileged trials. Run from the repository after make.
+"""Unprivileged trials. Run from the repository after make.
 
 Only private tmpfs workloads are supported here. Use f6_dm_flakey.sh for
 the separate hosted-runner experiment. See --help for reproducible subsets.

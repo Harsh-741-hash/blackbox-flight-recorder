@@ -68,4 +68,5 @@ FUZZ_TIME ?= 60
 fuzz-smoke: $(BUILD_DIR)
 	$(FUZZ_CC) -std=c11 -O1 -g -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -Iinclude \
 		fuzz/fuzz_recover.c src/recover_core.c src/wal_io.c src/crc32c.c -o $(BUILD_DIR)/fuzz_recover -lrt -pthread -lm
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/fuzz_recover fuzz/corpus -max_total_time=$(FUZZ_TIME)
+	mkdir -p $(BUILD_DIR)/fuzz-generated
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/fuzz_recover $(BUILD_DIR)/fuzz-generated fuzz/corpus -max_total_time=$(FUZZ_TIME)

@@ -44,7 +44,7 @@ The ring is mapped with `shm_open()` + `ftruncate()` + `mmap(MAP_SHARED)`. Produ
 
 Compile-time `_Static_assert`s enforce `ATOMIC_LLONG_LOCK_FREE == 2`, `_Alignof(bb_shm_ring_t) == 64`, exact cache-line offsets, and power-of-two capacity (`65536`).
 
-## 9-Stage Event Lifecycle & Acknowledgement Semantics
+## From capture to recovery
 
 An event passes through distinct states that must not be conflated:
 
@@ -60,13 +60,13 @@ An event passes through distinct states that must not be conflated:
 
 ### Per-Mode Acknowledgement & Durability Matrix
 
-Verified directly against `src/wal_io.c` and `src/bb_writer.c`:
+The writer releases ring slots and counts durable records at different points.
 
 | Mode | Underlying Sync Syscall | When SHM `tail` Advances | When Durable Counters / Oracle Advance | Buffered Unsynced Window |
 |---|---|---|---|---|
 | `none` | None during append; `fdatasync()` on segment seal only | After `write()` completes | Immediately after `write()` (records **write-return** only, not power-loss durable) | Unbounded until seal/OS writeback |
-| `fdatasync-batch` | Periodic `fdatasync()` (`bb_fdatasync_retry`) every `--sync-ms` | After `write()` completes (rolled back only if an immediate due `fdatasync()` fails) | After `fdatasync()` succeeds | Nominal synchronization interval of `--sync-ms`. Actual unsynchronized exposure may be longer during scheduling delays, I/O stalls, or synchronization failures. |
-| `fsync-every` *(CLI name)* | **`fdatasync()` (`bb_fdatasync_retry`) after every submitted batch** (not `fsync()`) | After `write()` + `fdatasync()` complete (rolled back on `fdatasync()` failure) | After `fdatasync()` succeeds | Current in-flight batch only |
+| `fdatasync-batch` | Periodic `fdatasync()` (`bb_fdatasync_retry`) every `--sync-ms` | After `write()` completes and any sync due on this append succeeds | After `fdatasync()` succeeds | Nominal synchronization interval of `--sync-ms`. Actual unsynchronized exposure may be longer during scheduling delays, I/O stalls, or synchronization failures. |
+| `fsync-every` *(CLI name)* | **`fdatasync()` (`bb_fdatasync_retry`) after every submitted batch** (not `fsync()`) | After `write()` + `fdatasync()` complete | After `fdatasync()` succeeds | Current in-flight batch only |
 | `odirect` | `4096 B` aligned `O_DIRECT` `write()` + `fdatasync()` | **Only after** both `write()` and `fdatasync()` succeed | After `fdatasync()` succeeds | Staged records remain unacknowledged in SHM until the aligned write and required `fdatasync()` complete successfully. Replay depends on the SHM mapping surviving. |
 | `naive` *(baseline)* | None (`fwrite()` + `fflush()` only) | After `fwrite()` + `fflush()` | Records `fflush()`-return only; no CRC, no seal | Unbounded |
 

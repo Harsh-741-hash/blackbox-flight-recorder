@@ -2,6 +2,16 @@
 
 All notable changes to **blackbox-flight-recorder** are documented here.
 
+## [v1.0.1] — 2026-12-21
+
+- Run the C and Python suites in temporary RAM storage with `bash scripts/test_ram.sh`. The command fails if pytest skips a test.
+- Keep new libFuzzer inputs in `build/fuzz-generated` so the original seeds stay unchanged.
+- Show missing F6 results separately from measured zero loss. Keep the rate-ramp legend for new datasets and reserve historical captions for the published data.
+- Validate both the CSV summary and plot dataset before restoring v1.0 annotations with `--v1-evidence`.
+- Clarify when the writer releases ring slots, how retention affects recovery and what the Pi measurements cover.
+
+The WAL format and recorder binaries are unchanged.
+
 ## [v1.0] — 2026-12-21
 
 First stable release of the C11 telemetry recorder for Linux on x86-64 and ARM64.

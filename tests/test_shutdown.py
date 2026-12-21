@@ -1,4 +1,4 @@
-"""Phase 3b. Isolate every ring and WAL. BB_EXT4_DIR selects a real disk for replay."""
+"""Isolate every ring and WAL. BB_EXT4_DIR selects a real disk for replay."""
 import json
 import os
 from pathlib import Path

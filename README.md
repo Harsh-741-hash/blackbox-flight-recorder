@@ -2,25 +2,17 @@
 
 [![CI](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml/badge.svg)](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml)
 
-Crash-safe, high-rate telemetry recorder in pure **C11** for Linux and Raspberry Pi 5.
+What survives if the process writing your telemetry dies halfway through a batch?
 
-This recorder follows the same general idea as automotive or aviation event data recorders: continuously capture sensor state into durable, integrity-checked storage so the final moments before a crash can be reconstructed reliably. It is a portfolio systems-engineering project and makes **no claim of aviation certification, automotive certification, functional safety compliance, or standards compliance**.
+This Linux recorder splits capture and storage between two C11 processes. The producer keeps filling a shared-memory ring while the writer restarts. The writer can replay records still in the ring, and the recovery tool checks the log one 64-byte record at a time.
 
 ![Demo of crash recovery, live telemetry, and CRC fault detection](docs/demo.gif)
 
-*Real Raspberry Pi 5 recording (`tmpfs`): live 3-pane `tmux` dashboard showing `bb_producer` telemetry, `bb_writer` commits, an actual `SIGKILL` and restart, recovery of `55,000` records with zero permanent loss, and detection of a deliberately injected bit flip.*
+The demo kills the writer with `SIGKILL` on a Raspberry Pi 5, restarts it, and recovers all 55,000 records. Then it flips a bit to show how the CRC check catches damage. The demo runs in RAM. A power cut would also erase the ring.
 
----
+On the Pi’s microSD card, syncing every 100 ms gave a median of **49,944.3 committed events/s** at a requested 50,000, with no drops. The cost shows up in latency. The median run’s p99 was **121.635 ms**. [Compare the other modes](#measured-results) before picking a sync interval.
 
-## Key Takeaways (At a Glance)
-
-- **Throughput & durability (`E1`, Pi 5 microSD `ext4`, `50,000 ev/s` offered):** `fdatasync-batch (100 ms)` committed `49,944.3 ev/s` with `0` drops, `71.3 / 121.6 / 142.6 ms` durable commit latency (in range), and `1.071×` block-layer write amplification.
-- **Hardware CRC-32C (`E2`, Pi 5 RAM, CPU 0):** ARMv8 `__crc32cd` reached `4,664.62 MB/s` (`13.72 ns/rec`) vs `1,242.9 MB/s` (`51.49 ns/rec`) in software — **`3.753×` speedup** (`parity=True`).
-- **Sync-discipline testing (`F6`, CI `ext4` `dm-flakey` `drop_writes`, 40 trials):** `batch100` and `odirect` lost **`0`** pre-drop acknowledged records; `none` lost `153,640` and `naive` lost `136,653`.
-- **10-minute stress soak (`E4`, Pi 5, `stress-ng` cores 2–3):** `6,000,000` committed records, `0` drops, `0` histogram overflows, `1.363×` block-layer amp, `4,164,999` retained contiguous records (16-segment retention).
-- **Fuzzing (`x86_64` CI, `clang` libFuzzer + ASan/UBSan):** `5,801,564` executions in `61 s` at commit `a83d8b3` (CI run `50771562235`), zero reported sanitizer defects.
-
----
+This is an experimental recorder for Linux. It has no aviation or automotive safety certification.
 
 ## Architecture & Guarantees
 
@@ -33,15 +25,15 @@ flowchart LR
     D -->|"STRICT / --crash-tolerant\n/ --repair"| V["bb_recover (C11)\nJSON + --dump-last"]
 ```
 
-- **Exact durability modes** (verified against `src/wal_io.c`; see [docs/architecture.md](docs/architecture.md)):
+The writer advances `tail` when the producer can reuse a slot. [When that happens](docs/architecture.md) depends on the mode.
 
 | Mode (CLI Name) | Underlying Sync Syscall | SHM `tail` Advances | Role |
 |---|---|---|---|
 | `none` | None on append; `fdatasync()` on seal only | After `write()` | Control (write-return only, not durable on power loss) |
-| `fdatasync-batch` | Periodic `fdatasync()` every `--sync-ms` | After `write()` *(rolled back if immediate due sync fails)* | Balanced durability/throughput |
+| `fdatasync-batch` | Periodic `fdatasync()` every `--sync-ms` | After `write()` and any sync due on this append succeeds | Balanced durability/throughput |
 | `fsync-every` | **`fdatasync()` after every batch** *(not `fsync()`)* | After `write()` + `fdatasync()` | Per-batch data sync (high ext4 write amp) |
 | `odirect` | `4096 B` aligned `O_DIRECT` + `PAD` + `fdatasync()` | **Only after** `write()` + `fdatasync()` | Bypasses page cache; strictly append-only |
-| `naive` *(baseline)* | `fwrite()` + `fflush()` only | After `fwrite()` + `fflush()` | Deliberately weak reference, **not** a competitor |
+| `naive` *(baseline)* | `fwrite()` + `fflush()` only | After `fwrite()` + `fflush()` | Buffered I/O baseline |
 
 *SHM `tail` advancement, `fdatasync()` completion, durable acknowledgement, and recovery are distinct stages. `O_DIRECT` alone does not guarantee persistence across power loss, and at-least-once replay is not exactly-once delivery. CRC-32C detects accidental corruption; it does not defend against deliberate adversarial modification.*
 
@@ -55,7 +47,7 @@ flowchart LR
 |---|---|
 | Minimum recorder build | `gcc`, `make` (Linux `x86_64` or `aarch64`) |
 | Complete C test suite | `gcc`, `make` |
-| Full `pytest` suite (incl. demo tests) | `python3`, `python3-pytest`, `strace`, **`tmux`**, **`asciinema`** |
+| Full `pytest` suite (incl. demo tests) | `python3`, `python3-pytest`, `strace`, **`tmux`**, **`asciinema`**, plus the plotting dependencies below |
 | Clean-checkout plotting | `python3`, `matplotlib`, `numpy` (`analysis/requirements.txt`) |
 | Doc / corpus regeneration | `python3` + compiled `build/` binaries |
 | Optional `x86_64` fuzz smoke test | `clang` (libFuzzer + ASan/UBSan; Pi builds stay `gcc`-only) |
@@ -68,6 +60,18 @@ pytest -q
 make sanitizers        # ASan/UBSan + TSan/UBSan (on ARM64, may need vm.mmap_rnd_bits=28)
 make chaos-smoke       # F1–F5 smoke tests in RAM (/dev/shm)
 ```
+
+### Run the C and Python suites in RAM on a Raspberry Pi
+
+On Raspberry Pi OS or Debian, run this from the repository root.
+
+```bash
+bash scripts/test_ram.sh
+```
+
+Install the compiler, build tools, Python, pytest, strace, tmux and asciinema listed above first. The script needs an executable `tmpfs` at `/tmp`, shared memory at `/dev/shm` and internet access. If pip is missing, it downloads Debian’s `python3-pip-whl` package and extracts it without sudo.
+
+The script copies the sources into RAM, installs the plotting dependencies there, rebuilds the recorder and runs `make test` and pytest. Any skipped test fails the run. It removes the temporary directory on exit, so each run downloads fresh wheels and leaves system Python unchanged. Run sanitizers and chaos smoke tests separately with the commands above.
 
 ### Safe Single-Shell RAM-Backed Example (`/dev/shm`)
 
@@ -95,7 +99,9 @@ bash -euo pipefail -c '
   P_PID=$!
 
   wait "$P_PID"
+  P_PID=""
   wait "$W_PID"
+  W_PID=""
   ./build/bb_recover --dir "$WAL_DIR" --strict --dump-last 5 --json
 '
 ```
@@ -114,7 +120,7 @@ All numbers are traceable to [results/eval_summary.csv](results/eval_summary.csv
 
 ### E1 — Durability vs. Throughput, Latency & Write Amplification
 
-*3 repeats/mode on Raspberry Pi 5 microSD (`ext4`), `50,000 ev/s` offered. Histogram ceiling is `2^32 ns` (`4,294.967 ms`). Overflow-censored percentiles are reported as `≥4,294.967 ms` (never as exact `max_ns` fallbacks). `none` reports write-return only; `naive` reports `fflush()`-return only.*
+*The Pi 5 received a target of 50,000 events/s for each completed mode on microSD (ext4). Rates are medians across three runs and drops are totals. The single-record sync trial targeted 5,000 events/s and timed out. Histogram ceiling is `2^32 ns` (`4,294.967 ms`). Overflow-censored percentiles are reported as `≥4,294.967 ms` (never as exact `max_ns` fallbacks). `none` reports write-return only; `naive` reports `fflush()`-return only.*
 
 | Mode | Latency Kind | Committed (ev/s) | Drops | p50 / p99 / p99.9 (ms) | Max (ms) | Block Amp |
 |---|---|---:|---:|---|---:|---:|
@@ -171,6 +177,8 @@ All numbers are traceable to [results/eval_summary.csv](results/eval_summary.csv
 
 ![E3 resilience and E4 soak results](analysis/figures/e3_e4_resilience_soak.png)
 
+The soak committed 6,000,000 records. Recovery found 4,164,999 consecutive records because the writer keeps only the latest 16 segments. Older segments had rotated out.
+
 ### Benchmark Provenance & Write-Budget Accounting
 - **Platform:** Raspberry Pi 5 (`aarch64`, microSD `ext4` for `E1`/`E1b`/`E4`/`F1`/`F4`/`F5`; RAM/`tmpfs` for `E2`/`F2`/`F3`/`F3b`); GitHub Actions `ubuntu-latest` (`ext4` `dm-flakey` `drop_writes`, commit `76b5001`, run `50705863922`) for `F6`.
 - **Logical writes:** `1,019,214,720 B` directly measured + `445,944,960 B` reconstructed E3 lower bound + `~1,200,000 B` estimated (`fsync-batch1` `r0`) = `~1,466,359,680 B` (below `2.00 GB` cap).
@@ -193,7 +201,7 @@ python3 scripts/gen_format_doc.py --build-dir build --out docs/format.md
 make fuzz-smoke
 ```
 
-*(Advanced: regenerate CSV + `plot_data.json` from private raw logs via `python3 analysis/analyze_results.py --raw-dir <dir> --f6-log <log> --out-plot-data results/plot_data.json`.)*
+*(Advanced: regenerate CSV + `plot_data.json` from your own logs with `python3 analysis/analyze_results.py --raw-dir <dir> --f6-log <log> --out-csv my-results.csv --out-plot-data my-plots.json`. Use `--v1-evidence` only to reproduce the original campaign from its archived inputs.)*
 
 ---
 
@@ -202,7 +210,7 @@ make fuzz-smoke
 - **RAM demo vs card benchmarks:** `docs/demo.gif` runs in `tmpfs`; `E1`/`E1b`/`E4`/`F1`/`F4`/`F5` ran on Pi 5 microSD `ext4`.
 - **Histogram ceiling:** The `2^32 ns` (`4,294.967 ms`) histogram overflows for multi-second stalls (`fsync-batch64`, `odirect-10ms`). Censored quantiles are never shown as exact percentiles.
 - **Short rate ramp:** `E1b` (`2 s`) measures short bursts, not indefinitely sustained throughput.
-- **Approved `fsync-batch1` deviation:** `r0` hit the `60 s` timeout (`~1.2 MB` logical est. / `306,475,008 B` block); remaining repetitions were skipped under budget protection.
+- **Single-record sync (`fsync-batch1`):** `r0` hit the `60 s` timeout (`~1.2 MB` logical est. / `306,475,008 B` block); remaining repetitions were skipped under budget protection.
 - **Block-layer vs NAND/FTL:** `/sys/block/mmcblk0/stat` excludes internal microSD FTL garbage collection and wear leveling; `40 TB` TBW percentages are illustrative only.
 - **No physical power-cut testing:** `dm-flakey` tests Linux block-layer sync discipline, not volatile microSD caches or hardware write reordering.
 - **Fuzzing scope:** `5,801,564` libFuzzer runs (`61 s`, `a83d8b3`, CI run `50771562235`) exercise `bb_recover_scan_ex()`; directory-level recovery and repair are covered by integration tests and `simfs`. It does not prove exhaustive correctness.
@@ -216,7 +224,7 @@ make fuzz-smoke
 - [docs/design-decisions.md](docs/design-decisions.md) — Engineering trade-offs, histogram limits, and rejected alternatives.
 - [docs/format.md](docs/format.md) — Script-generated WAL binary format walkthrough with real hexdumps.
 - [docs/interview.md](docs/interview.md) — 12 concise engineering Q&A grounded in actual measurements.
-- [CHANGELOG.md](CHANGELOG.md) — Release notes for `v1.0`.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and fixes.
 - [results/eval_summary.csv](results/eval_summary.csv) · [results/plot_data.json](results/plot_data.json) — Machine-readable summaries and plot dataset.
 
 ---

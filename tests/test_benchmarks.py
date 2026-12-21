@@ -1,4 +1,4 @@
-"""Unit tests for Phase 5 benchmark runner guards, accounting, and analyzer."""
+"""Unit tests for benchmark runner guards, accounting, and analyzer."""
 import json
 from pathlib import Path
 import sys
@@ -547,3 +547,63 @@ def test_public_plot_data_and_figures_from_tracked_json(tmp_path):
         assert width >= 800 and height >= 400, f"{name} unexpected dimensions {width}x{height}"
         arr = mpimg.imread(str(p))
         assert float(arr.std()) > 0.05, f"{name} appears blank (std={arr.std()})"
+
+
+def test_partial_campaign_has_no_historical_claims(tmp_path):
+    log = tmp_path / "f6.log"
+    trial = {"case": "F6", "mode": "none", "oracle": 7, "lost_pre_drop": 2,
+             "duplicates": 0, "bad_records": 0}
+    log.write_text(json.dumps(trial) + "\n")
+    (tmp_path / "e1.jsonl").write_text(json.dumps({"mode_id": "custom", "status": "failed"}))
+    rows = ar.build_rows(tmp_path, log)
+    assert len(rows) == 2
+    assert "60s" not in rows[0]["notes"]
+    assert rows[1]["trials"] == 1 and rows[1]["drops_total"] == 2
+    assert "50705863922" not in rows[1]["notes"]
+    data = ar.export_plot_data(tmp_path, log)
+    assert not data["provenance"]
+    assert not ar.is_v1_dataset(ar.export_plot_data(tmp_path, log, v1=True))
+    assert ar.is_v1_dataset(json.loads((ROOT / "results/plot_data.json").read_text()))
+
+
+def test_f6_plot_does_not_invent_zero_loss(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    import plot_graphs as pg
+    figures = []
+    monkeypatch.setattr(pg.plt, "close", lambda fig: figures.append(fig))
+    pg.plot_e3_e4([], [], tmp_path)
+    ax = figures[-1].axes[0]
+    assert not ax.patches and any(t.get_text() == "No F6 data" for t in ax.texts)
+    pg.plot_e3_e4([{"mode": "none", "lost_pre_drop_sum": 3, "trials": 1}], [], tmp_path)
+    ax = figures[-1].axes[0]
+    assert [bar.get_height() for bar in ax.patches] == [3]
+    assert "n=1" in ax.get_xticklabels()[0].get_text()
+    assert "76b5001" not in ax.get_title()
+
+
+def test_archive_rejects_changed_csv_before_writing(tmp_path, monkeypatch):
+    data = json.loads((ROOT / "results/plot_data.json").read_text())
+    monkeypatch.setattr(ar, "export_plot_data", lambda *a, **kw: data)
+    output = tmp_path / "summary.csv"
+    output.write_text("original")
+    monkeypatch.setattr(sys, "argv", ["analyze_results", "--raw-dir", str(tmp_path),
+                                     "--out-csv", str(output), "--v1-evidence"])
+    with pytest.raises(SystemExit) as exc:
+        ar.main()
+    assert exc.value.code == 2
+    assert output.read_text() == "original"
+
+
+def test_custom_ramp_keeps_legend(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    import plot_graphs as pg
+    figures = []
+    with monkeypatch.context() as patch:
+        patch.setattr(pg.plt, "close", lambda fig: figures.append(fig))
+        pg.plot_e1b([{"mode_id": "custom", "rate_req_evps": 1000,
+                      "committed_evps": 990}], tmp_path)
+    fig = figures[-1]
+    ax = fig.axes[0]
+    assert "custom" in [label.get_text() for label in ax.get_legend().get_texts()]
+    assert "Pi 5" not in ax.get_title()
+    pg.plt.close(fig)

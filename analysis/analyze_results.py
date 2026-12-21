@@ -16,6 +16,8 @@ Evidence & statistics policy:
 """
 import argparse
 import csv
+import hashlib
+import io
 import json
 from pathlib import Path
 import statistics
@@ -167,7 +169,7 @@ def _e1_series(sub, val_key, q, count_key=None, ovf_key=None, max_key=None):
     return out
 
 
-def build_rows(raw_dir, f6_log=None):
+def build_rows(raw_dir, f6_log=None, *, v1=False):
     rows = []
     state_path = Path(raw_dir) / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {"completed_runs": {}}
@@ -201,7 +203,7 @@ def build_rows(raw_dir, f6_log=None):
                     "INCOMPLETE 60s timeout; logical_bytes (~1.2 MB) from du -sh; "
                     "~255.4x write amp is an estimate from this incomplete trial, not steady-state; "
                     "r1/r2 skipped under approved 5.00 GB budget protection"
-                ),
+                ) if v1 else "Incomplete trial. No steady-state latency data.",
             })
             continue
         sub = full_sub
@@ -349,7 +351,8 @@ def build_rows(raw_dir, f6_log=None):
                 "logical_bytes_measured": 0,
                 "logical_bytes_estimated": 0,
                 "block_bytes_measured": 0,
-                "notes": "intentionally skipped (approved budget protection after E1 fsync-batch1 timeout)",
+                "notes": ("intentionally skipped (approved budget protection after E1 fsync-batch1 timeout)"
+                          if v1 else "Skipped to stay within the write budget."),
             })
 
     # ---- E2 ----
@@ -404,8 +407,9 @@ def build_rows(raw_dir, f6_log=None):
             ),
         })
 
-    # ---- F6 (reused from accepted Phase 4 CI logs) ----
+    # ---- F6 ----
     if f6_log:
+        source = "Phase 4 commit 76b5001 CI run 50705863922; " if v1 else ""
         f6 = parse_f6_ci_log(f6_log)
         for m in ("none", "batch100", "odirect", "naive"):
             sub = [t for t in f6 if t["mode"] == m]
@@ -417,7 +421,7 @@ def build_rows(raw_dir, f6_log=None):
             rows.append({
                 "experiment": "F6",
                 "mode": m,
-                "status": "reused_ci_phase4",
+                "status": "reused_ci_phase4" if v1 else "observed_trials",
                 "latency_kind": "n/a",
                 "evidence_type": "ci_dm_flakey_ext4",
                 "trials": len(sub),
@@ -425,7 +429,7 @@ def build_rows(raw_dir, f6_log=None):
                 "logical_bytes_measured": 0,
                 "logical_bytes_estimated": 0,
                 "block_bytes_measured": 0,
-                "notes": f"Phase 4 commit 76b5001 CI run 50705863922; lost_pre_drop_sum={lost_pre} dups={dups} bad={bad} oracle_range=[{min(t['oracle'] for t in sub)}..{max(t['oracle'] for t in sub)}]",
+                "notes": f"{source}lost_pre_drop_sum={lost_pre} dups={dups} bad={bad} oracle_range=[{min(t['oracle'] for t in sub)}..{max(t['oracle'] for t in sub)}]",
             })
 
     # ---- E4 ----
@@ -475,7 +479,7 @@ def build_rows(raw_dir, f6_log=None):
     return rows
 
 
-def export_plot_data(raw_dir, f6_log=None):
+def export_plot_data(raw_dir, f6_log=None, *, v1=False):
     """Export a compact, sanitized, tracked JSON dataset for clean-checkout plotting."""
     raw_dir = Path(raw_dir)
     e1_raw = load_jsonl(raw_dir / "e1.jsonl")
@@ -558,7 +562,7 @@ def export_plot_data(raw_dir, f6_log=None):
             "e1_e1b_e2_e4": "Raspberry Pi 5 microSD ext4 (E2 RAM only); Phase 5 accepted evidence",
             "f6": "GitHub Actions ubuntu-latest ext4 dm-flakey drop_writes; commit 76b5001 run 50705863922",
             "deviations": "E1 fsync-batch1 r0 timed out at 60s; r1/r2 and E1b skipped under 5.00 GB budget protection",
-        },
+        } if v1 else {},
         "e1": e1_out,
         "e1b": e1b_out,
         "e2": e2_out,
@@ -590,25 +594,44 @@ FIELDS = [
 ]
 
 
+def is_v1_dataset(data):
+    """Only the published dataset can use the original run-specific captions."""
+    canonical = json.dumps(data, sort_keys=True).encode()
+    return hashlib.sha256(canonical).hexdigest() == (
+        "8b4ae5b5abe56b3f36791113631fe30713e93a446c19bf353dde4c08e5b3e305"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-dir", type=Path, required=True, help="dir containing e1/e1b/e2/e3/e4.jsonl")
     parser.add_argument("--f6-log", type=Path, help="saved Phase 4 GitHub Actions f6_trials.log")
     parser.add_argument("--out-csv", type=Path, default=Path("results/eval_summary.csv"))
     parser.add_argument("--out-plot-data", type=Path, help="optional path to write sanitized plot_data.json")
+    parser.add_argument("--v1-evidence", action="store_true",
+                        help="restore historical annotations for the archived v1.0 campaign")
     args = parser.parse_args()
+    if args.out_plot_data or args.v1_evidence:
+        pdata = export_plot_data(args.raw_dir, args.f6_log, v1=args.v1_evidence)
+        if args.v1_evidence and not is_v1_dataset(pdata):
+            parser.error("inputs do not reproduce the v1.0 plot dataset")
 
-    rows = build_rows(args.raw_dir, args.f6_log)
+    rows = build_rows(args.raw_dir, args.f6_log, v1=args.v1_evidence)
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=FIELDS, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    summary = buffer.getvalue()
+    # E3 and other CSV-only fields are absent from the plot dataset.
+    if args.v1_evidence and hashlib.sha256(summary.encode()).hexdigest() != (
+        "9ddb493c23f3ada27861fd68d4e3a68a624588a999343d564f503484f26d23cf"
+    ):
+        parser.error("inputs do not reproduce the v1.0 CSV summary")
     args.out_csv.parent.mkdir(parents=True, exist_ok=True)
-    with args.out_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+    args.out_csv.write_text(summary, encoding="utf-8", newline="\n")
     print(f"Wrote {len(rows)} rows to {args.out_csv}")
 
     if args.out_plot_data:
-        pdata = export_plot_data(args.raw_dir, args.f6_log)
         args.out_plot_data.parent.mkdir(parents=True, exist_ok=True)
         args.out_plot_data.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"Wrote public plot dataset to {args.out_plot_data}")

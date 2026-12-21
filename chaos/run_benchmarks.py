@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 5 benchmark campaign runner (E1, E1b, E2, E3 [F1-F5], E4).
+"""Benchmark campaign runner (E1, E1b, E2, E3 [F1-F5], E4).
 
 Enforces cumulative write protection:
   - Logical write cap:              2,000,000,000 bytes (2.00 GB decimal)
