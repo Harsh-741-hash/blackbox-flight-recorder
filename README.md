@@ -120,7 +120,7 @@ bash scripts/demo.sh
 
 ## Measured results
 
-These numbers come from one benchmark session on a Raspberry Pi 5 on 21 Dec 2026. The F6 trials ran on GitHub Actions. The [summary CSV](results/eval_summary.csv) and [plot data](results/plot_data.json) stay fixed so you can reproduce the figures. [A second CSV](results/eval_summary_v2.csv) has the same values with clearer labels. Its byte columns are totals across trials, and `lost_acked` holds the F6 losses. [Later CI runs](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml) repeat the fault tests on fresh runners. Their loss counts can vary.
+These numbers come from one benchmark session on a Raspberry Pi 5 on 21 Dec 2026. The F6 trials ran on GitHub Actions. The results are in the [summary CSV](results/eval_summary_v2.csv). Its byte columns are totals across trials, and `lost_acked` holds the F6 losses. The [original CSV](results/eval_summary.csv) has the same values under the v1.0 labels. It and the [plot data](results/plot_data.json) stay fixed so you can reproduce the figures. [Later CI runs](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml) repeat the fault tests on fresh runners. Their loss counts can vary.
 
 The highest estimated write amplification came from the slowest E1 workload. Syncing after every record timed out at 5,000 events/s. In 60 seconds the block device reported about 306 MB written for an estimated 1.2 MB of log data. The remaining single-record trials were skipped to limit card wear.
 
@@ -249,7 +249,7 @@ The original inputs are in `blackbox-v1-evidence.zip` on the [v1.0.5 release pag
 - [docs/format.md](docs/format.md): The log format, byte by byte, with real hexdumps
 - [docs/technical-faq.md](docs/technical-faq.md): Questions about replay, slow storage and test coverage
 - [CHANGELOG.md](CHANGELOG.md): What changed in each release
-- [results/eval_summary.csv](results/eval_summary.csv) · [results/plot_data.json](results/plot_data.json): The measured data
+- [results/eval_summary_v2.csv](results/eval_summary_v2.csv) · [results/plot_data.json](results/plot_data.json): The measured data
 
 ---
 

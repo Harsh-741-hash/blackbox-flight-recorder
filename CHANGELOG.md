@@ -1,5 +1,12 @@
 # Changelog
 
+## [v1.0.6] - 2026-12-21
+
+- The example systemd unit no longer restarts the writer after exit 3. The writer uses that code when it refuses a damaged log.
+- The README and docs link to `results/eval_summary_v2.csv`, which has the clearer labels.
+
+The programs and the WAL format are unchanged.
+
 ## [v1.0.5] - 2026-12-21
 
 - The writer refuses to start if repairing the log would discard valid records after a damaged one. `--accept-discard` repairs anyway. Any startup repair that discards data now prints the counts and the backup path.

@@ -1,6 +1,6 @@
 # Technical FAQ
 
-[README](../README.md) · [Architecture](architecture.md) · [Design Decisions](design-decisions.md) · [WAL Format](format.md) · [Benchmark CSV](../results/eval_summary.csv)
+[README](../README.md) · [Architecture](architecture.md) · [Design Decisions](design-decisions.md) · [WAL Format](format.md) · [Benchmark CSV](../results/eval_summary_v2.csv)
 
 ## How can two processes safely share a ring?
 
