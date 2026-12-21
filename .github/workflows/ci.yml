@@ -53,20 +53,16 @@ jobs:
       - name: Run ASan/UBSan and TSan/UBSan suites
         run: make sanitizers
 
-      - name: Fuzz smoke test (Phase 7+; x86_64 only, clang libFuzzer, 60 s)
+      - name: Fuzz smoke test (x86_64 only, clang libFuzzer, 60 s)
         if: matrix.os == 'ubuntu-latest'
         run: |
-          if [ -f fuzz/fuzz_recover.c ] && [ -f src/recover_core.c ]; then
-            if ! command -v clang >/dev/null 2>&1; then
-              sudo apt-get install -y clang
-            fi
-            mkdir -p build
-            clang -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -Iinclude \
-              fuzz/fuzz_recover.c src/recover_core.c src/crc32c.c -o build/fuzz_recover
-            ./build/fuzz_recover fuzz/corpus -max_total_time=60
-          else
-            echo "SKIP: fuzz/fuzz_recover.c not yet implemented"
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get install -y clang
           fi
+          mkdir -p build
+          clang -std=c11 -O1 -g -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -fsanitize=fuzzer,address,undefined -Iinclude \
+            fuzz/fuzz_recover.c src/recover_core.c src/wal_io.c src/crc32c.c -o build/fuzz_recover -lrt -pthread -lm
+          ./build/fuzz_recover fuzz/corpus -max_total_time=60
 
   # Independent job so a blocked dm-flakey kernel/sandbox never masks build/sanitizer results.
   # Status: UNVERIFIED until executed on GitHub Actions.

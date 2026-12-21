@@ -446,10 +446,11 @@ EOF
 chmod +x "${WORK}/main.sh"
 
 # Launch dedicated 3-pane tmux session (108x30 for crisp, readable README display)
+# Use explicit -l sizes (not deprecated -p %) so detached tmux 3.1–3.5 never fails with "size missing".
 tmux new-session -d -s "${SESSION}" -x 108 -y 30 "bash '${WORK}/left.sh' '${RING_PATH}' '${DONE_FLAG}'"
 tmux set-option -t "${SESSION}" status off >/dev/null
-tmux split-window -h -t "${SESSION}:0.0" -p 58 "bash '${WORK}/top.sh' '${WAL_DIR}' '${STATUS_FILE}' '${ORACLE_ACTIVE}' '${DONE_FLAG}'"
-tmux split-window -v -t "${SESSION}:0.1" -p 68 "bash '${WORK}/main.sh'"
+tmux split-window -h -t "${SESSION}:0.0" -l 62 "bash '${WORK}/top.sh' '${WAL_DIR}' '${STATUS_FILE}' '${ORACLE_ACTIVE}' '${DONE_FLAG}'"
+tmux split-window -v -t "${SESSION}:0.1" -l 20 "bash '${WORK}/main.sh'"
 tmux select-pane -t "${SESSION}:0.2"
 
 # Correct exit-status capture (no `if !` inversion bug!)
