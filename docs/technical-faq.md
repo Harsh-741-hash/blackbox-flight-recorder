@@ -40,7 +40,7 @@ Consider a kill just after a successful sync. If the tail has yet to advance, th
 
 ## What does the fuzzer check?
 
-The libFuzzer harness runs the segment scanner twice, compares counters, checks that record counts fit the input, and checks strict acceptance against a separate bitwise CRC implementation. ASan and UBSan run alongside it. [One CI run](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/runs/50771562235) completed 5,801,564 executions in 61 seconds. Directory repair gets separate tests.
+The libFuzzer harness runs the segment scanner twice, compares counters, checks that record counts fit the input, and checks strict acceptance against a separate bitwise CRC implementation. libFuzzer runs the single-segment scanner under ASan/UBSan in CI; coverage saturates within seconds. Directory-level recovery is covered by integration tests and simfs.
 
 ## Why run a simulator as well as Linux fault tests?
 

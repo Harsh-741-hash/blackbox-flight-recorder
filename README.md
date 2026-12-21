@@ -10,7 +10,7 @@ This Linux recorder splits capture and storage between two C11 processes. The pr
 
 The demo kills the writer with `SIGKILL` on a Raspberry Pi 5, restarts it, and recovers all 55,000 records. Then it flips a bit to show how the CRC check catches damage. The demo runs in RAM. A power cut would also erase the ring.
 
-On the Pi’s microSD card, syncing every 100 ms gave a median of **49,944.3 committed events/s** at a requested 50,000, with no drops. The cost shows up in latency. The median run’s p99 was **121.635 ms**. [Compare the other modes](#measured-results) before picking a sync interval.
+On the Pi’s microSD card, syncing every 100 ms kept up with a requested 50,000 events/s and dropped nothing. Across three runs the median throughput was 49,944 events/s and the median p99 was 121.6 ms. [Compare the other modes](#measured-results) before picking a sync interval.
 
 This is an experimental recorder for Linux. It has no aviation or automotive safety certification.
 
@@ -124,7 +124,9 @@ The highest estimated write amplification came from the slowest E1 workload. Syn
 
 ### E1 — Durability vs. Throughput, Latency & Write Amplification
 
-The completed modes ran at a target of 50,000 events/s. Rates are medians across three runs. Drops are totals. The histogram stops at 4,294.967 ms, so ≥ marks a lower bound. For `none` and `naive` the latency ends when the write or flush returns, before durability is guaranteed.
+The completed modes ran at a target of 50,000 events/s. Rates are medians across three runs. Drops are totals. Each E1 run lasted 10 s. The histogram stops at 4,294.967 ms, so ≥ marks a lower bound. For `none` and `naive` the latency ends when the write or flush returns, before durability is guaranteed.
+
+Latency is measured from the producer timestamp, so it includes time queued in the ring. In the modes that could not keep up, most of the multi-second p50 is time spent waiting in the ring.
 
 | Mode | Latency Kind | Committed (ev/s) | Drops | p50 / p99 / p99.9 (ms) | Max (ms) | Block Amp |
 |---|---|---:|---:|---|---:|---:|
@@ -231,7 +233,7 @@ Use `--v1-evidence` only with the original archived inputs. For mixed histogram 
 - **Short rate ramp:** `E1b` (2 s) measures short bursts, not indefinitely sustained throughput.
 - **Block-layer vs NAND/FTL:** `/sys/block/mmcblk0/stat` excludes internal microSD FTL garbage collection and wear leveling; 40 TB TBW percentages are illustrative only.
 - **No physical power-cut testing:** `dm-flakey` tests Linux block-layer sync discipline, not volatile microSD caches or hardware write reordering.
-- **Fuzzing scope:** 5,801,564 libFuzzer runs (61 s, `a83d8b3`, CI run 50771562235) exercise `bb_recover_scan_ex()`; directory-level recovery and repair are covered by integration tests and `simfs`. It does not prove exhaustive correctness.
+- **Fuzzing scope:** libFuzzer runs the single-segment scanner under ASan/UBSan in CI; coverage saturates within seconds. Directory-level recovery is covered by integration tests and simfs.
 - **No certification:** Does not claim compliance with DO-178, ISO 26262, or any EDR standard.
 
 ---
