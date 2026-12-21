@@ -19,6 +19,9 @@ import csv
 import hashlib
 import io
 import json
+import os
+import re
+import tempfile
 from pathlib import Path
 import statistics
 
@@ -38,6 +41,7 @@ def load_jsonl(path):
 def parse_f6_ci_log(log_path):
     p = Path(log_path)
     trials = []
+    seen = set()
     decoder = json.JSONDecoder()
     for number, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         # GitHub logs prepend timestamps and job labels to the JSON payload.
@@ -50,8 +54,27 @@ def parse_f6_ci_log(log_path):
             if '"F6"' in line and '"case"' in line:
                 raise ValueError(f"{p}:{number}: malformed F6 JSON") from exc
             continue
-        if record.get("case") == "F6":
-            trials.append(record)
+        if record.get("case") != "F6":
+            continue
+        where = f"{p}:{number}"
+        mode = record.get("mode")
+        if mode not in ("none", "batch100", "odirect", "naive"):
+            raise ValueError(f"{where}: unsupported F6 mode {mode!r}")
+        if (record.get("error") is not None or record.get("passed") is False
+                or record.get("status") in ("failed", "error", "timeout")):
+            raise ValueError(f"{where}: failed F6 trial")
+        # Single-trial excerpts may omit identifiers. Never count an identical
+        # excerpt twice, even when its JSON keys have been reordered.
+        if "trial" in record:
+            if type(record["trial"]) is not int or type(record.get("seed", 0)) is not int:
+                raise ValueError(f"{where}: invalid F6 identity")
+            identity = (mode, record.get("seed"), record["trial"])
+        else:
+            identity = json.dumps(record, sort_keys=True)
+        if identity in seen:
+            raise ValueError(f"{where}: duplicate F6 trial")
+        seen.add(identity)
+        trials.append(record)
     if not trials:
         raise ValueError(f"No F6 trials found in {p}")
     return trials
@@ -180,23 +203,55 @@ def _e1_series(sub, val_key, q, count_key=None, ovf_key=None, max_key=None):
     return out
 
 
+def completed_e1(record):
+    return (record.get("writer") is not None and not record.get("error")
+            and record.get("status", "completed") == "completed")
+
+
+def e1_attempts(raw_dir, state):
+    """Include runner failures that occurred before the JSONL append."""
+    attempts = load_jsonl(Path(raw_dir) / "e1.jsonl")
+    logged = {r["run_id"]: r for r in attempts if "run_id" in r and not completed_e1(r)}
+    for failure in state.get("failed_runs", []):
+        run_id = failure["run_id"]
+        match = re.fullmatch(r"E1-(.+)-r[0-9]+", run_id)
+        if not match:
+            continue
+        if run_id in logged:
+            # Prefer the recorded estimate to the runner's reserved budget.
+            row = logged.pop(run_id)
+            if row.get("block_bytes") is None:
+                row["block_bytes"] = failure.get("block_bytes")
+            if "logical_bytes" not in row and "logical_bytes_estimated" not in row:
+                row["logical_bytes_estimated"] = failure["logical_bytes_estimated"]
+        else:
+            attempts.append(dict(failure, mode_id=match.group(1)))
+    return attempts
+
+
 def build_rows(raw_dir, f6_log=None, *, v1=False):
     rows = []
     state_path = Path(raw_dir) / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {"completed_runs": {}}
 
     # ---- E1 ----
-    e1 = load_jsonl(Path(raw_dir) / "e1.jsonl")
+    e1 = e1_attempts(raw_dir, state)
     modes = []
     for r in e1:
         if r["mode_id"] not in modes:
             modes.append(r["mode_id"])
     for m in modes:
-        sub = [r for r in e1 if r["mode_id"] == m]
-        full_sub = [r for r in sub if "writer" in r]
-        if not full_sub:
-            est_log = sum(r.get("logical_bytes", 0) for r in sub)
-            blk_b = sum(r.get("block_bytes", 0) for r in sub)
+        attempts = [r for r in e1 if r["mode_id"] == m]
+        sub = [r for r in attempts if completed_e1(r)]
+        failed = [r for r in attempts if not completed_e1(r)]
+        estimated = sum(r.get("logical_bytes_estimated", r.get("logical_bytes", 0))
+                        for r in failed)
+        block_total = sum(r.get("block_bytes") or 0 for r in attempts)
+        unknown = sum(r.get("block_bytes") is None or bool(r.get("block_unknown"))
+                      for r in attempts)
+        block_note = (f"; known block bytes only ({unknown} unknown)" if unknown else "")
+        if not sub:
+            sub = attempts
             wamp = [r["write_amp"] for r in sub if r.get("write_amp") is not None]
             rows.append({
                 "experiment": "E1",
@@ -204,26 +259,25 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
                 "status": sub[0].get("status", "incomplete"),
                 "latency_kind": "n/a",
                 "evidence_type": "pi_microsd_ext4",
-                "trials": len(sub),
+                "trials": len(attempts),
                 "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
                 "logical_bytes_measured": 0,
-                "logical_bytes_estimated": est_log,
-                "block_bytes_measured": blk_b,
+                "logical_bytes_estimated": estimated,
+                "block_bytes_measured": block_total,
                 "write_amp_med": fmt(med(wamp), 1),
                 "notes": (
                     "INCOMPLETE 60s timeout; logical_bytes (~1.2 MB) from du -sh; "
                     "~255.4x write amp is an estimate from this incomplete trial, not steady-state; "
                     "r1/r2 skipped under approved 5.00 GB budget protection"
-                ) if v1 else "Incomplete trial. No steady-state latency data.",
+                ) if v1 else "Incomplete trial. No steady-state latency data." + block_note,
             })
             continue
-        sub = full_sub
+        reps = f"{len(sub)} rep" + ("s" if len(sub) != 1 else "")
         w_evps = [r["writer"]["committed_evps"] for r in sub]
         p_off = [r["producer"]["offered"] / max(r["producer"]["elapsed_s"], 1e-9) for r in sub]
         p_enq = [r["producer"]["enqueued"] / max(r["producer"]["elapsed_s"], 1e-9) for r in sub]
         drops = [r["producer"]["dropped"] for r in sub]
         log_b = [r["logical_bytes"] for r in sub]
-        blk_b = [r["block_bytes"] for r in sub]
         wamp = [r["write_amp"] for r in sub if r.get("write_amp") is not None]
 
         c50 = c99 = c999 = None
@@ -246,7 +300,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             fl_max_med = med(fl_maxes)
             seal = []
             pad_pct = 0.0
-            note = "per-run median (3 reps); naive reports fflush()-return latency only (weak ref, not durable)"
+            note = f"per-run median ({reps}); naive reports fflush()-return latency only (weak ref, not durable)"
         elif m == "none":
             wr50, wr50_s = classify_quantile_series(_e1_series(sub, "write_ret_p50_ns", 0.50, "committed", "commit_overflow", "commit_max_ns"))
             wr99, wr99_s = classify_quantile_series(_e1_series(sub, "write_ret_p99_ns", 0.99, "committed", "commit_overflow", "commit_max_ns"))
@@ -260,7 +314,7 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             tot_recs = sum(r["writer"]["committed"] + r["writer"]["pad_records"] for r in sub)
             tot_pad = sum(r["writer"]["pad_records"] for r in sub)
             pad_pct = (100.0 * tot_pad / tot_recs) if tot_recs > 0 else 0.0
-            note = "per-run median (3 reps); write-return only (not durable on power loss); durable commit fields left empty"
+            note = f"per-run median ({reps}); write-return only (not durable on power loss); durable commit fields left empty"
         else:
             c50, c50_s = classify_quantile_series(_e1_series(sub, "commit_p50_ns", 0.50, "committed", "commit_overflow", "commit_max_ns"))
             c99, c99_s = classify_quantile_series(_e1_series(sub, "commit_p99_ns", 0.99, "committed", "commit_overflow", "commit_max_ns"))
@@ -278,19 +332,21 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             pad_pct = (100.0 * tot_pad / tot_recs) if tot_recs > 0 else 0.0
             if ovf_runs > 0:
                 note = (
-                    f"per-run median (3 reps); histogram overflow in {ovf_runs}/{len(sub)} runs "
+                    f"per-run median ({reps}); histogram overflow in {ovf_runs}/{len(sub)} runs "
                     f"(limit={HIST_RANGE_LIMIT_MS:.3f} ms); censored percentiles left empty; see commit_max_ms_* and *_status"
                 )
             else:
-                note = "per-run median (3 reps); seal spike reported separately"
+                note = f"per-run median ({reps}); seal spike reported separately"
 
+        if failed:
+            note += f"; {len(sub)} completed, {len(failed)} incomplete; writes include all attempts"
         rows.append({
             "experiment": "E1",
             "mode": m,
-            "status": "completed",
+            "status": "partial" if failed else "completed",
             "latency_kind": latency_kind_for(m),
             "evidence_type": "pi_microsd_ext4",
-            "trials": len(sub),
+            "trials": len(attempts),
             "hist_range_limit_ms": fmt(HIST_RANGE_LIMIT_MS, 3),
             "offered_evps_med": fmt(med(p_off), 1),
             "enqueued_evps_med": fmt(med(p_enq), 1),
@@ -323,11 +379,11 @@ def build_rows(raw_dir, f6_log=None, *, v1=False):
             "overflow_total": sum(ovf),
             "commit_overflow_runs": ovf_runs,
             "logical_bytes_measured": sum(log_b),
-            "logical_bytes_estimated": 0,
-            "block_bytes_measured": sum(blk_b),
+            "logical_bytes_estimated": estimated,
+            "block_bytes_measured": block_total,
             "write_amp_med": fmt(med(wamp), 3),
             "pad_pct": fmt(pad_pct, 2),
-            "notes": note,
+            "notes": note + block_note,
         })
 
     # ---- E1b ----
@@ -501,7 +557,7 @@ def export_plot_data(raw_dir, f6_log=None, *, v1=False):
 
     e1_out = []
     for r in e1_raw:
-        if "writer" not in r:
+        if not completed_e1(r):
             continue
         w = r["writer"]
         m = r["mode_id"]
@@ -613,6 +669,44 @@ def is_v1_dataset(data):
     )
 
 
+def validate_paths(raw_dir, f6_log, outputs):
+    inputs = [raw_dir / name for name in (
+        "e1.jsonl", "e1b.jsonl", "e2.jsonl", "e3.jsonl", "e4.jsonl", "state.json"
+    )]
+    if f6_log:
+        inputs.append(f6_log)
+    for path in outputs:
+        target = path.resolve()
+        for other in inputs:
+            if (target == other.resolve() or
+                    (path.exists() and other.exists() and path.samefile(other))):
+                raise ValueError(f"Conflicting report paths: {path} and {other}")
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Expected a regular output file: {path}")
+        if any(target in other.resolve().parents or other.resolve() in target.parents
+               for other in outputs if other != path):
+            raise ValueError("An output file cannot also be an output directory")
+        inputs.append(path)
+
+
+def write_reports(reports):
+    """Stage all reports before replacement. Each rename is atomic on its filesystem."""
+    staged = []
+    try:
+        for path, content in reports:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False
+            ) as stream:
+                staged.append((Path(stream.name), path))
+                stream.write(content)
+        for temporary, path in staged:
+            os.replace(temporary, path)
+    finally:
+        for temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-dir", type=Path, required=True, help="dir containing e1/e1b/e2/e3/e4.jsonl")
@@ -625,6 +719,8 @@ def main():
     if not args.raw_dir.is_dir():
         parser.error(f"Raw input directory not found: {args.raw_dir}")
     try:
+        outputs = [args.out_csv] + ([args.out_plot_data] if args.out_plot_data else [])
+        validate_paths(args.raw_dir, args.f6_log, outputs)
         rows = build_rows(args.raw_dir, args.f6_log, v1=args.v1_evidence)
         if not rows:
             parser.error("No benchmark results found")
@@ -647,13 +743,15 @@ def main():
         "9ddb493c23f3ada27861fd68d4e3a68a624588a999343d564f503484f26d23cf"
     ):
         parser.error("inputs do not reproduce the v1.0 CSV summary")
-    args.out_csv.parent.mkdir(parents=True, exist_ok=True)
-    args.out_csv.write_text(summary, encoding="utf-8", newline="\n")
-    print(f"Wrote {len(rows)} rows to {args.out_csv}")
-
+    reports = [(args.out_csv, summary)]
     if args.out_plot_data:
-        args.out_plot_data.parent.mkdir(parents=True, exist_ok=True)
-        args.out_plot_data.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8", newline="\n")
+        reports.append((args.out_plot_data, json.dumps(pdata, indent=2) + "\n"))
+    try:
+        write_reports(reports)
+    except OSError as exc:
+        parser.error(f"Cannot write reports: {exc}")
+    print(f"Wrote {len(rows)} rows to {args.out_csv}")
+    if args.out_plot_data:
         print(f"Wrote public plot dataset to {args.out_plot_data}")
 
 

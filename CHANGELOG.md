@@ -2,6 +2,13 @@
 
 All notable changes to **blackbox-flight-recorder** are documented here.
 
+## [v1.0.3] — 2026-12-21
+
+- Reject report paths that alias benchmark inputs or each other. Stage both reports before replacing either file.
+- Count failed E1 attempts in write totals and report the actual repetition count. Only completed runs contribute to performance measurements.
+- Reject duplicate, failed and unsupported F6 trials while accepting validated subsets.
+- Clarify the latency histogram limit in the technical FAQ.
+
 ## [v1.0.2] — 2026-12-21
 
 - Show exact p99 medians when enough runs fall below the histogram limit. Mark uncertain medians as lower bounds.

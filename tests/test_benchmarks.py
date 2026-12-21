@@ -695,3 +695,116 @@ def test_partial_f6_report_is_usable(tmp_path, monkeypatch):
     ar.main()
     trials = json.loads(data.read_text())["f6"]
     assert len(trials) == 1 and trials[0]["lost_pre_drop_sum"] == 2
+
+
+@pytest.mark.parametrize("alias", ["direct", "relative", "symlink", "hardlink", "log",
+                                   "state", "same-output", "linked-outputs"])
+def test_report_aliases_preserve_evidence(tmp_path, monkeypatch, alias):
+    raw = tmp_path / "e1.jsonl"
+    raw.write_text('{"mode_id":"none","status":"timeout"}')
+    state = tmp_path / "state.json"
+    state.write_text("{}")
+    log = tmp_path / "trials.log"
+    log.write_text(json.dumps(dict(case="F6", mode="none", lost_pre_drop=1, oracle=2,
+                                   duplicates=0, bad_records=0)))
+    csv = tmp_path / "summary.csv"
+    csv.write_text("previous")
+    plot = tmp_path / "plot.json"
+    if alias == "direct":
+        csv = raw
+    elif alias == "relative":
+        (tmp_path / "sub").mkdir()
+        csv = tmp_path / "sub" / ".." / raw.name
+    elif alias == "symlink":
+        plot.symlink_to(raw)
+    elif alias == "hardlink":
+        plot.hardlink_to(raw)
+    elif alias == "log":
+        plot = log
+    elif alias == "state":
+        csv = state
+    elif alias == "same-output":
+        plot = csv
+    elif alias == "linked-outputs":
+        plot.hardlink_to(csv)
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    monkeypatch.setattr(sys, "argv", ["analyze", "--raw-dir", str(tmp_path),
+                                     "--f6-log", str(log), "--out-csv", str(csv),
+                                     "--out-plot-data", str(plot)])
+    with pytest.raises(SystemExit) as exc:
+        ar.main()
+    assert exc.value.code == 2
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+
+def test_report_staging_failure_and_replacement(tmp_path):
+    first, second = tmp_path / "summary.csv", tmp_path / "plot.json"
+    first.write_text("original")
+    second.write_text("original")
+    with pytest.raises(OSError):
+        ar.write_reports([(first, "changed"), (second / "child", "invalid")])
+    assert first.read_text() == second.read_text() == "original"
+    assert set(tmp_path.iterdir()) == {first, second}
+    ar.write_reports([(first, "header\n"), (second, "{}\n")])
+    assert first.read_bytes() == b"header\n"
+    assert second.read_bytes() == b"{}\n"
+    assert set(tmp_path.iterdir()) == {first, second}
+
+
+@pytest.mark.parametrize("source", ["jsonl", "state", "both", "failed-with-writer"])
+def test_e1_failed_attempt_accounting(tmp_path, source):
+    good = dict(mode_id="none", run_id="E1-none-r0", logical_bytes=64,
+                block_bytes=512, write_amp=8,
+                producer=dict(offered=1, enqueued=1, elapsed_s=1, dropped=0),
+                writer=dict(committed=1, committed_evps=20, pad_records=0, seal_max_ns=1,
+                            commit_overflow=0, write_ret_p99_ns=3000000))
+    failed = dict(mode_id="none", run_id="E1-none-r1", status="timeout",
+                  block_bytes=10000, logical_bytes=500)
+    rows = [good]
+    if source == "failed-with-writer":
+        failed["writer"] = {"committed_evps": 999}
+    if source != "state":
+        rows.append(failed)
+    if source in ("state", "both"):
+        entry = dict(run_id=failed["run_id"], status="timeout", logical_bytes_estimated=500,
+                     block_bytes=10000)
+        (tmp_path / "state.json").write_text(json.dumps({"failed_runs": [entry]}))
+    raw = tmp_path / "e1.jsonl"
+    raw.write_text("\n".join(map(json.dumps, rows)))
+    row, = ar.build_rows(tmp_path)
+    assert row["status"] == "partial" and row["trials"] == 2
+    assert row["logical_bytes_measured"] == 64 and row["logical_bytes_estimated"] == 500
+    assert row["block_bytes_measured"] == 10512
+    assert float(row["committed_evps_med"]) == 20
+    assert float(row["write_ret_p99_ms_med"]) == 3
+    assert "1 rep)" in row["notes"] and "1 incomplete" in row["notes"]
+    assert len(ar.export_plot_data(tmp_path)["e1"]) == 1
+
+
+def test_e1_unknown_block_count_is_disclosed(tmp_path):
+    entry = dict(run_id="E1-fsync-batch1-r0", status="timeout", logical_bytes_estimated=500,
+                 block_bytes=None, block_unknown=True)
+    (tmp_path / "state.json").write_text(json.dumps({"failed_runs": [entry]}))
+    row, = ar.build_rows(tmp_path)
+    assert row["mode"] == "fsync-batch1" and "1 unknown" in row["notes"]
+
+
+@pytest.mark.parametrize("change", [{"error": "cleanup failed"}, {"status": "failed"},
+                                    {"mode": "unknown"}, {"lost_pre_drop": 2}])
+def test_invalid_f6_in_partial_log(tmp_path, change):
+    log = tmp_path / "ci.log"
+    trial = dict(case="F6", mode="none", seed=99, trial=2, lost_pre_drop=1,
+                 oracle=10, duplicates=0, bad_records=0)
+    log.write_text(json.dumps(trial) + "\n" + json.dumps(dict(trial, **change)))
+    for report in (ar.build_rows, ar.export_plot_data):
+        with pytest.raises(ValueError, match="failed|unsupported|duplicate"):
+            report(tmp_path, log)
+
+
+def test_distinct_f6_identities_in_partial_log(tmp_path):
+    log = tmp_path / "ci.log"
+    trial = dict(case="F6", mode="none", seed=1, trial=0, lost_pre_drop=1,
+                 oracle=10, duplicates=0, bad_records=0)
+    records = [trial, dict(trial, seed=2), dict(trial, mode="naive"), dict(trial, trial=1)]
+    log.write_text("\n".join(map(json.dumps, records)))
+    assert sum(r["trials"] for r in ar.build_rows(tmp_path, log)) == 4

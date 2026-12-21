@@ -48,4 +48,4 @@ With `simfs` the test can fail a particular sync or tear a particular sector and
 
 ## Which measurements are still missing?
 
-Two E1 modes ran past its ceiling, so the current data cannot tell us how far apart their p99 latencies were. A separate power-cut rig with disposable storage would answer the hardware question.
+Two E1 modes exceeded the latency histogram’s 4.295-second limit, so the current data cannot tell us how far apart their p99 latencies were. A separate power-cut rig with disposable storage would answer the hardware question.

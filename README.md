@@ -212,6 +212,10 @@ python3 analysis/analyze_results.py --raw-dir my-logs --f6-log my-f6.log \
 python3 analysis/plot_graphs.py --plot-data my-plots.json --out-dir my-figures
 ```
 
+Choose separate output files for the CSV and JSON. The analyzer checks for aliases with input files and stages both reports before replacing each file atomically.
+
+For E1, `trials` counts all attempts. A `partial` row includes estimated logical writes and known block writes from failed attempts. Only completed attempts contribute to performance statistics. F6 accepts subsets of the campaign but rejects failed trials, duplicate identities and unknown modes.
+
 Use `--v1-evidence` only with the original archived inputs. For mixed histogram overflows the plot shows the median when the middle sample or samples are known. A hatched bar shows a lower bound when they aren’t.
 
 ---
