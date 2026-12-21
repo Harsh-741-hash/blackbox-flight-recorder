@@ -33,8 +33,8 @@
 ```text
 00000000  42 42 57 41 4c 30 30 31 01 00 00 00 01 00 00 00  |BBWAL001........|
 00000010  11 27 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |.'..............|
-00000020  59 8f 35 1c 94 3a f3 18 74 05 7e d2 20 de 47 ae  |Y.5..:..t.~. .G.|
-00000030  96 0c ed a4 02 b3 e5 c3 00 00 00 00 25 6d 77 a6  |............%mw.|
+00000020  39 c9 c0 f8 12 41 f3 18 74 05 7e d2 20 de 47 ae  |9....A..t.~. .G.|
+00000030  96 0c ed a4 02 b3 e5 c3 00 00 00 00 af 63 3d 51  |.............c=Q|
 ```
 
 Decoded values:
@@ -43,10 +43,10 @@ Decoded values:
 - `segment_id`: `1`
 - `ring_epoch`: `10001`
 - `prev_last_seq`: `0`
-- `created_real_ns`: `1797845084053802841`
+- `created_real_ns`: `1797852225989560633`
 - `boot_id`: `74057ed220de47ae960ceda402b3e5c3`
 - `reserved`: `0`
-- `header_crc32c`: `0xa6776d25` (verified against independent CRC-32C)
+- `header_crc32c`: `0x513d63af` (verified against independent CRC-32C)
 
 ---
 
@@ -54,7 +54,7 @@ Decoded values:
 
 | Offset | Size | Field | Type | Description |
 |---:|---:|---|---|---|
-| `0` | `4` | `magic` | `uint32_t` | `0x42425231` (`"BBR1"` little-endian) |
+| `0` | `4` | `magic` | `uint32_t` | Numeric `0x42425231` (mnemonic `"BBR1"`; little-endian bytes `31 52 42 42`, ASCII `1RBB`) |
 | `4` | `2` | `event_type` | `uint16_t` | `1`=`TELEM`, `2`=`FAULT`, `3`=`MARKER`, `4`=`HEARTBEAT`, `5`=`PAD` |
 | `6` | `2` | `flags` | `uint16_t` | Bit 0: `BB_FLAG_FAULT_ACTIVE`; Bit 1: `BB_FLAG_CLOCK_RESYNC` |
 | `8` | `8` | `seq` | `uint64_t` | Monotonic sequence (`+1` per offered event; `0` for `PAD`) |
@@ -72,21 +72,21 @@ Decoded values:
 
 ```text
 00000040  31 52 42 42 01 00 00 00 01 00 00 00 00 00 00 00  |1RBB............|
-00000050  78 76 a6 7f 1d 06 00 00 1a fc ff ff f3 01 00 00  |xv..............|
+00000050  1d d1 30 5c 9c 0c 00 00 1a fc ff ff f3 01 00 00  |..0\............|
 00000060  cc 03 00 00 82 ec ff ff bf 09 00 00 07 00 00 00  |................|
-00000070  b1 04 00 00 b9 0b cf 39 7d 01 00 00 d5 45 68 74  |.......9}....Eht|
+00000070  b1 04 00 00 b9 0b cf 39 7d 01 00 00 07 f4 1a 1e  |.......9}.......|
 00000080  31 52 42 42 01 00 00 00 02 00 00 00 00 00 00 00  |1RBB............|
-00000090  68 fb a7 7f 1d 06 00 00 1c fc ff ff f2 01 00 00  |h...............|
+00000090  25 56 32 5c 9c 0c 00 00 1c fc ff ff f2 01 00 00  |%V2\............|
 000000a0  cc 03 00 00 8c ec ff ff ba 09 00 00 0e 00 00 00  |................|
-000000b0  b2 04 00 00 ba 0b ce 39 7e 01 00 00 17 07 2c 09  |.......9~.....,.|
+000000b0  b2 04 00 00 ba 0b ce 39 7e 01 00 00 5c bc b3 e8  |.......9~...\...|
 ```
 
 Record 1 decoded:
-- `magic`: `0x42425231` (`"BBR1"`)
+- `magic`: `0x42425231` (mnemonic `"BBR1"`, stored LE bytes `31 52 42 42`, ASCII `"1RBB"`)
 - `event_type`: `1` (`TELEM`)
 - `flags`: `0x0000`
 - `seq`: `1`
-- `ts_mono_ns`: `6723765433976`
+- `ts_mono_ns`: `13865701134621`
 - `accel_mg`: `[-998, 499, 972]`
 - `gyro_mdps`: `[-4990, 2495, 7]`
 - `speed_cmps`: `1201` (`12.01 m/s`)
@@ -94,7 +94,7 @@ Record 1 decoded:
 - `voltage_mv`: `14799`
 - `temp_ddegc`: `381` (`38.1 C`)
 - `status_bits`: `0x0000`
-- `crc32c`: `0x746845d5` (verified against independent CRC-32C)
+- `crc32c`: `0x1e1af407` (verified against independent CRC-32C)
 
 ---
 
@@ -106,17 +106,17 @@ Source: *writer-generated O_DIRECT segment*.
 
 ```text
 00000140  31 52 42 42 05 00 00 00 00 00 00 00 00 00 00 00  |1RBB............|
-00000150  95 10 ee 7f 1d 06 00 00 00 00 00 00 00 00 00 00  |................|
+00000150  06 55 79 5c 9c 0c 00 00 00 00 00 00 00 00 00 00  |.Uy\............|
 00000160  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|
-00000170  00 00 00 00 00 00 00 00 00 00 00 00 1e 09 2a 2f  |..............*/|
+00000170  00 00 00 00 00 00 00 00 00 00 00 00 50 84 00 0d  |............P...|
 ```
 
 Decoded:
-- `magic`: `0x42425231` (`"BBR1"`)
+- `magic`: `0x42425231` (mnemonic `"BBR1"`, stored LE bytes `31 52 42 42`, ASCII `"1RBB"`)
 - `event_type`: `5` (`BB_EVT_PAD`)
 - `seq`: `0`
-- `ts_mono_ns`: `6723770126485`
-- `crc32c`: `0x2f2a091e` (verified against independent CRC-32C)
+- `ts_mono_ns`: `13865705886982`
+- `crc32c`: `0x0d008450` (verified against independent CRC-32C)
 
 ---
 

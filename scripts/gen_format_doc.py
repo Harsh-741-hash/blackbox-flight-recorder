@@ -21,6 +21,11 @@ REC_MAGIC = 0x42425231
 EVT_PAD = 5
 
 
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(f"format doc verification failed: {msg}")
+
+
 def crc32c(data: bytes) -> int:
     crc = 0xFFFFFFFF
     for b in data:
@@ -157,16 +162,22 @@ def main() -> int:
     h_magic, h_ver, h_segid, h_epoch, h_prev, h_real = struct.unpack_from("<8sIIQQQ", hdr, 0)
     h_boot = hdr[40:56].hex()
     h_res, h_crc = struct.unpack_from("<II", hdr, 56)
-    assert h_crc == crc32c(hdr[:60]), "header CRC mismatch"
+    require(h_crc == crc32c(hdr[:60]), "header CRC mismatch")
+    require(h_magic == b"BBWAL001", f"unexpected header magic: {h_magic!r}")
 
     r1_m, r1_evt, r1_fl, r1_seq, r1_ts = struct.unpack_from("<IHHQQ", rec1, 0)
     r1_ax, r1_ay, r1_az, r1_gx, r1_gy, r1_gz = struct.unpack_from("<iiiiii", rec1, 24)
     r1_spd, r1_rpm, r1_v, r1_temp, r1_st, r1_crc = struct.unpack_from("<IHHhHI", rec1, 48)
-    assert r1_crc == crc32c(rec1[:60]), "record 1 CRC mismatch"
+    require(r1_crc == crc32c(rec1[:60]), "record 1 CRC mismatch")
+    require(r1_m == REC_MAGIC, f"unexpected record magic: 0x{r1_m:08x}")
+    r1_magic_bytes = rec1[0:4]
+    r1_magic_hex = " ".join(f"{b:02x}" for b in r1_magic_bytes)
+    r1_magic_ascii = r1_magic_bytes.decode("ascii")
 
     p_m, p_evt, p_fl, p_seq, p_ts = struct.unpack_from("<IHHQQ", pad_rec, 0)
     (p_crc,) = struct.unpack_from("<I", pad_rec, 60)
-    assert p_crc == crc32c(pad_rec[:60]), "PAD record CRC mismatch"
+    require(p_crc == crc32c(pad_rec[:60]), "PAD record CRC mismatch")
+    require(p_evt == EVT_PAD and p_seq == 0, "PAD record invariant mismatch")
 
     doc = f"""# WAL Binary Format (`BBWAL001`)
 
@@ -221,7 +232,7 @@ Decoded values:
 
 | Offset | Size | Field | Type | Description |
 |---:|---:|---|---|---|
-| `0` | `4` | `magic` | `uint32_t` | `0x42425231` (`"BBR1"` little-endian) |
+| `0` | `4` | `magic` | `uint32_t` | Numeric `0x42425231` (mnemonic `"BBR1"`; little-endian bytes `31 52 42 42`, ASCII `1RBB`) |
 | `4` | `2` | `event_type` | `uint16_t` | `1`=`TELEM`, `2`=`FAULT`, `3`=`MARKER`, `4`=`HEARTBEAT`, `5`=`PAD` |
 | `6` | `2` | `flags` | `uint16_t` | Bit 0: `BB_FLAG_FAULT_ACTIVE`; Bit 1: `BB_FLAG_CLOCK_RESYNC` |
 | `8` | `8` | `seq` | `uint64_t` | Monotonic sequence (`+1` per offered event; `0` for `PAD`) |
@@ -243,7 +254,7 @@ Decoded values:
 ```
 
 Record 1 decoded:
-- `magic`: `0x{r1_m:08x}` (`"BBR1"`)
+- `magic`: `0x{r1_m:08x}` (mnemonic `"BBR1"`, stored LE bytes `{r1_magic_hex}`, ASCII `"{r1_magic_ascii}"`)
 - `event_type`: `{r1_evt}` (`TELEM`)
 - `flags`: `0x{r1_fl:04x}`
 - `seq`: `{r1_seq}`
@@ -270,7 +281,7 @@ Source: *{pad_source}*.
 ```
 
 Decoded:
-- `magic`: `0x{p_m:08x}` (`"BBR1"`)
+- `magic`: `0x{p_m:08x}` (mnemonic `"BBR1"`, stored LE bytes `31 52 42 42`, ASCII `"1RBB"`)
 - `event_type`: `{p_evt}` (`BB_EVT_PAD`)
 - `seq`: `{p_seq}`
 - `ts_mono_ns`: `{p_ts}`

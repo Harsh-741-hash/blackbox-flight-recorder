@@ -10,7 +10,7 @@
 
 #define BB_SEG_MAGIC         "BBWAL001"
 #define BB_SEG_MAGIC_LEN     8u
-#define BB_REC_MAGIC         0x42425231u /* "BBR1" LE */
+#define BB_REC_MAGIC         0x42425231u /* mnemonic "BBR1"; LE bytes 31 52 42 42 ("1RBB") */
 #define BB_FORMAT_VER        1u
 #define BB_SECTOR_ALIGN      4096u
 #define BB_RECORD_SIZE       64u
