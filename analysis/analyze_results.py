@@ -11,7 +11,9 @@ Evidence & statistics policy:
   - Preserves valid in-range percentiles and explicitly flags mixed-censoring aggregates.
   - Separates measured logical bytes, reconstructed/estimated logical bytes, and measured block-layer bytes.
   - Explicitly labels latency_kind: durable_commit vs write_return_only vs flush_return_only.
-  - Explicitly labels experiment status: completed, timeout_60s_saturated, skipped_budget_protection, reused_ci_phase4.
+  - Explicitly labels experiment status: completed, timeout_60s_saturated, skipped_budget_protection, ci_f6_run_50705863922.
+  - Byte columns ending in _total are sums across trials. lost_acked holds F6 losses; drops_total holds ring drops.
+  - --v1-evidence rebuilds the archived v1.0 CSV byte for byte. --labeled-csv writes the same rows with current labels.
   - Clearly distinguishes Pi microSD ext4, Pi RAM/tmpfs, and CI dm-flakey evidence.
 """
 import argparse
@@ -691,6 +693,47 @@ FIELDS = [
 ]
 
 
+# Column names in new reports. FIELDS keeps the archived v1.0 layout for the evidence check.
+RENAMED = {
+    "logical_bytes_measured": "logical_bytes_measured_total",
+    "block_bytes_measured": "block_bytes_measured_total",
+}
+CURRENT_FIELDS = [RENAMED.get(name, name) for name in FIELDS]
+CURRENT_FIELDS.insert(CURRENT_FIELDS.index("drops_total") + 1, "lost_acked")
+
+CARD_WEAR = "skipped to limit card wear (5 GB block-write cap)"
+RELABELED_NOTES = (
+    ("skipped under approved 5.00 GB budget protection", CARD_WEAR),
+    ("intentionally skipped (approved budget protection after E1 fsync-batch1 timeout)",
+     f"{CARD_WEAR} after E1 fsync-batch1 timeout"),
+    ("Phase 4 commit", "commit"),
+)
+
+
+def current_schema(rows):
+    """Relabel rows for new reports. Every measured value is copied unchanged."""
+    out = []
+    for row in rows:
+        new = {RENAMED.get(key, key): value for key, value in row.items()}
+        if row.get("experiment") == "F6":
+            # F6 counts acknowledged records that were lost, not ring drops.
+            new["lost_acked"] = new.pop("drops_total", "")
+        if new.get("status") == "reused_ci_phase4":
+            new["status"] = "ci_f6_run_50705863922"
+        for old, text in RELABELED_NOTES:
+            new["notes"] = new.get("notes", "").replace(old, text)
+        out.append(new)
+    return out
+
+
+def csv_text(rows, fields):
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buffer.getvalue()
+
+
 def is_v1_dataset(data):
     """Only the published dataset can use the original run-specific captions."""
     canonical = json.dumps(data, sort_keys=True).encode()
@@ -744,12 +787,16 @@ def main():
     parser.add_argument("--out-csv", type=Path, default=Path("results/eval_summary.csv"))
     parser.add_argument("--out-plot-data", type=Path, help="optional path to write sanitized plot_data.json")
     parser.add_argument("--v1-evidence", action="store_true",
-                        help="restore historical annotations for the archived v1.0 campaign")
+                        help="rebuild the archived v1.0 reports and check them byte for byte")
+    parser.add_argument("--labeled-csv", type=Path,
+                        help="with --v1-evidence, also write the rows with current column names and labels")
     args = parser.parse_args()
+    if args.labeled_csv and not args.v1_evidence:
+        parser.error("--labeled-csv requires --v1-evidence")
     if not args.raw_dir.is_dir():
         parser.error(f"Raw input directory not found: {args.raw_dir}")
     try:
-        outputs = [args.out_csv] + ([args.out_plot_data] if args.out_plot_data else [])
+        outputs = [path for path in (args.out_csv, args.out_plot_data, args.labeled_csv) if path]
         validate_paths(args.raw_dir, args.f6_log, outputs)
         rows = build_rows(args.raw_dir, args.f6_log, v1=args.v1_evidence)
         if not rows:
@@ -763,17 +810,16 @@ def main():
     except (OSError, ValueError, KeyError) as exc:
         parser.error(f"Invalid benchmark input: {exc}")
 
-    buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=FIELDS, extrasaction="ignore", lineterminator="\n")
-    writer.writeheader()
-    writer.writerows(rows)
-    summary = buffer.getvalue()
+    labeled = csv_text(current_schema(rows), CURRENT_FIELDS)
+    summary = csv_text(rows, FIELDS) if args.v1_evidence else labeled
     # E3 and other CSV-only fields are absent from the plot dataset.
     if args.v1_evidence and hashlib.sha256(summary.encode()).hexdigest() != (
         "9ddb493c23f3ada27861fd68d4e3a68a624588a999343d564f503484f26d23cf"
     ):
         parser.error("inputs do not reproduce the v1.0 CSV summary")
     reports = [(args.out_csv, summary)]
+    if args.labeled_csv:
+        reports.append((args.labeled_csv, labeled))
     if args.out_plot_data:
         reports.append((args.out_plot_data, json.dumps(pdata, indent=2) + "\n"))
     try:

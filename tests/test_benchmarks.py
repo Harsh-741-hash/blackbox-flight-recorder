@@ -595,6 +595,32 @@ def test_archive_rejects_changed_csv_before_writing(tmp_path, monkeypatch):
     assert output.read_text() == "original"
 
 
+def test_labeled_csv_keeps_every_archived_value():
+    import csv
+    with (ROOT / "results/eval_summary.csv").open(newline="", encoding="utf-8") as f:
+        archived = list(csv.DictReader(f))
+    tracked = (ROOT / "results/eval_summary_v2.csv").read_bytes().decode("utf-8")
+    assert tracked == ar.csv_text(ar.current_schema(archived), ar.CURRENT_FIELDS)
+    labeled = list(csv.DictReader(tracked.splitlines()))
+    assert len(labeled) == len(archived) and "Phase" not in tracked
+    for old, new in zip(archived, labeled):
+        for name in ar.FIELDS:
+            if name in ("status", "notes", "drops_total"):
+                continue
+            assert new[ar.RENAMED.get(name, name)] == old[name]
+        lost, drops = new["lost_acked"], new["drops_total"]
+        assert (lost, drops) == ((old["drops_total"], "") if old["experiment"] == "F6"
+                                 else ("", old["drops_total"]))
+
+
+def test_labeled_csv_requires_archived_inputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["analyze", "--raw-dir", str(tmp_path),
+                                     "--labeled-csv", str(tmp_path / "labeled.csv")])
+    with pytest.raises(SystemExit) as exc:
+        ar.main()
+    assert exc.value.code == 2 and not list(tmp_path.iterdir())
+
+
 def test_custom_ramp_keeps_legend(tmp_path, monkeypatch):
     pytest.importorskip("matplotlib")
     import plot_graphs as pg

@@ -23,7 +23,7 @@ python3 -c 'import pytest'
 # Keep build outputs and pytest discovery separate from downloaded packages.
 mkdir -p "$work/src/results"
 cp -R .github Makefile README.md include src tests scripts chaos analysis docs fuzz "$work/src/"
-cp results/{eval_summary.csv,plot_data.json} "$work/src/results/"
+cp results/{eval_summary.csv,eval_summary_v2.csv,plot_data.json} "$work/src/results/"
 cd "$work"
 
 # Debian minimal images can include pytest without pip or venv.

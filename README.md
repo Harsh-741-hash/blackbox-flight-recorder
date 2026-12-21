@@ -118,7 +118,7 @@ bash scripts/demo.sh
 
 ## Measured Results
 
-These tables describe the original benchmark campaign. The [summary CSV](results/eval_summary.csv) and [plot data](results/plot_data.json) stay fixed so you can reproduce the figures. [Later CI runs](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml) repeat the fault tests on fresh runners. Their loss counts can vary.
+These tables describe the original benchmark campaign. The [summary CSV](results/eval_summary.csv) and [plot data](results/plot_data.json) stay fixed so you can reproduce the figures. [A second CSV](results/eval_summary_v2.csv) has the same values with clearer labels. Its byte columns are totals across trials, and `lost_acked` holds the F6 losses. [Later CI runs](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml) repeat the fault tests on fresh runners. Their loss counts can vary.
 
 The highest estimated write amplification came from the slowest E1 workload. Syncing after every record timed out at 5,000 events/s. In 60 seconds the block device reported about 306 MB written for an estimated 1.2 MB of log data. The remaining single-record trials were skipped to conserve the card’s write budget.
 
@@ -216,13 +216,13 @@ python3 analysis/analyze_results.py --raw-dir my-logs --f6-log my-f6.log \
 python3 analysis/plot_graphs.py --plot-data my-plots.json --out-dir my-figures
 ```
 
-Choose separate output files for the CSV and JSON. The analyzer checks for aliases with input files and stages both reports before replacing each file atomically.
+New reports use the column names in `results/eval_summary_v2.csv`. Choose separate output files for the CSV and JSON. The analyzer checks for aliases with input files and stages both reports before replacing each file atomically.
 
 The CSV labels RAM and card storage separately. An E1 group with different storage labels is marked `mixed`. Missing storage metadata is `unknown`. E4 labels use the requested duration and recorded stress command.
 
 For E1, `trials` counts all attempts. A `partial` row includes estimated logical writes and known block writes from failed attempts. Only completed attempts contribute to performance statistics. F6 accepts subsets of the campaign but rejects failed trials, duplicate identities and unknown modes.
 
-Use `--v1-evidence` only with the original archived inputs. For mixed histogram overflows the plot shows the median when the middle sample or samples are known. A hatched bar shows a lower bound when they aren’t.
+Use `--v1-evidence` only with the original archived inputs. It rebuilds `results/eval_summary.csv` byte for byte, and `--labeled-csv` writes the relabeled copy. For mixed histogram overflows the plot shows the median when the middle sample or samples are known. A hatched bar shows a lower bound when they aren’t.
 
 ---
 
