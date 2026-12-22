@@ -120,6 +120,8 @@ bash scripts/demo.sh
 
 ## Measured results
 
+The tests have short names. E1 and E1b measure speed, E2 the CRC, E3 and F1 to F6 what happens after faults, and E4 a 10-minute run under load.
+
 These numbers come from one benchmark session on a Raspberry Pi 5 on 21 Dec 2026. The F6 trials ran on GitHub Actions. The results are in the [summary CSV](results/eval_summary_v2.csv). Its byte columns are totals across trials, and `lost_acked` holds the F6 losses. The [original CSV](results/eval_summary.csv) has the same values under the v1.0 labels. It and the [plot data](results/plot_data.json) stay fixed so you can reproduce the figures. [Later CI runs](https://github.com/Harsh-741-hash/blackbox-flight-recorder/actions/workflows/ci.yml) repeat the fault tests on fresh runners. Their loss counts can vary.
 
 The highest estimated write amplification came from the slowest E1 workload. Syncing after every record timed out at 5,000 events/s. In 60 seconds the block device reported about 306 MB written for an estimated 1.2 MB of log data. The remaining single-record trials were skipped to limit card wear.
@@ -257,4 +259,4 @@ The original inputs are in `blackbox-v1-evidence.zip` on the [v1.0.5 release pag
 
 MIT License, see [LICENSE](LICENSE). Copyright (c) 2026 Harsh Sharma.
 
-See also: [qnx-telemetry-pipeline](https://github.com/Harsh-741-hash/qnx-telemetry-pipeline), [can-bus-intrusion-detector](https://github.com/Harsh-741-hash/can-bus-intrusion-detector)
+My other projects: [mini_rtos](https://github.com/Harsh-741-hash/mini_rtos), [qnx-telemetry-pipeline](https://github.com/Harsh-741-hash/qnx-telemetry-pipeline), [can-bus-intrusion-detector](https://github.com/Harsh-741-hash/can-bus-intrusion-detector)
